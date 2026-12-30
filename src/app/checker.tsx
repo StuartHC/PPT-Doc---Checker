@@ -31,6 +31,11 @@ type PageInfo = {
   page_number: number;
   read_status: string;
   error: string | null;
+  read_attempt: number;
+  read_model: string | null;
+  read_duration_ms: number | null;
+  read_http_status: number | null;
+  read_error_type: string | null;
 };
 
 type Detail = {
@@ -146,6 +151,7 @@ export function Checker({ checkId }: { checkId?: string }) {
     }
     setBusy("");
     if (failures.length) setError(failures.join(" "));
+    else if (readerReady) await readAll(false);
   }
 
   async function uploadOne(
@@ -207,28 +213,34 @@ export function Checker({ checkId }: { checkId?: string }) {
         const prep = await prepared.json().catch(() => ({}));
         if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
         if (!prep.done) {
-          setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""}`);
+          setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
           await refreshDetail(checkId);
           continue;
         }
         break;
       }
       guard = 0;
-      while (guard < 120) {
+      while (guard < 400) {
         guard += 1;
+        setBusy(copy.reading);
         const res = await fetch(`/api/checks/${checkId}/read`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({ retry: retry && guard === 1 }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.error) {
-          throw new Error(data.error || copy.readStopped);
-        }
-        const label = data.filename ? `${data.filename} · ${copy.page} ${data.pageNumber ?? ""}` : `${copy.reading} ${guard}`;
-        setBusy(`${copy.reading} ${label}`);
+        if (!res.ok) throw new Error(data.error || copy.readStopped);
+        const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
+        setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
         await refreshDetail(checkId);
-        if (data.done) break;
+        if (data.done) {
+          if (data.failures?.length) {
+            setCanRetryRead(true);
+            setError(data.failures.map((item: { filename: string; pageNumber: number; error: string }) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
+          }
+          break;
+        }
+        if (data.waiting) await new Promise((resolve) => setTimeout(resolve, 1500));
       }
       setBusy("");
     } catch (error) {
@@ -237,6 +249,22 @@ export function Checker({ checkId }: { checkId?: string }) {
       setError(error instanceof Error ? error.message : copy.readStopped);
       await refreshDetail(checkId);
     }
+  }
+
+  async function retryPage(pageId: string) {
+    if (!checkId) return;
+    setBusy(copy.reading);
+    setError("");
+    const res = await fetch(`/api/checks/${checkId}/read`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ retry: true, pageId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    setBusy("");
+    if (!res.ok) setError(data.error || copy.readStopped);
+    await refreshDetail(checkId);
+    if (!data.done) await readAll(false);
   }
 
   async function compare() {
@@ -393,11 +421,37 @@ export function Checker({ checkId }: { checkId?: string }) {
               ))}
               <div style={{ marginTop: 14 }}>
                 <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
-                  {pending || canRetryRead ? copy.retry : copy.read}
+                  {busy ? copy.reading : pending || canRetryRead ? copy.retry : copy.read}
                 </button>
               </div>
             </section>
           )}
+
+          {detail.pages.some((page) => page.read_status === "error") && (
+            <section className="card">
+              {detail.pages.filter((page) => page.read_status === "error").map((page) => {
+                const doc = detail.documents.find((item) => item.id === page.document_id);
+                return (
+                  <div className="spread" key={page.id} style={{ marginTop: 8 }}>
+                    <span className="small">{doc?.filename} · {copy.page} {page.page_number}: {page.error}</span>
+                    <button className="ghost" type="button" disabled={Boolean(busy)} onClick={() => retryPage(page.id)}>{copy.retryPage}</button>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          <details className="review-box">
+            <summary>{copy.technical}</summary>
+            {detail.pages.map((page) => {
+              const doc = detail.documents.find((item) => item.id === page.document_id);
+              return (
+                <p className="small" key={page.id}>
+                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"}
+                </p>
+              );
+            })}
+          </details>
 
           {step === 2 && (
             <section className="card">
@@ -544,7 +598,8 @@ function correctionPath(finding: Finding): string | null {
 function statusLabel(status: string, copy: ReturnType<typeof t>): string {
   if (status === "read") return copy.statusRead;
   if (status === "error") return copy.statusError;
-  if (status === "preparing") return copy.preparing;
+  if (status === "preparing") return copy.saved;
+  if (status === "reading") return copy.reading;
   return copy.statusPending;
 }
 

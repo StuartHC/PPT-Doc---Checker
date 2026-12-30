@@ -13,16 +13,22 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const { id } = await context.params;
   const check = await getCheck(id, identity.stage);
   if (!check) return json({ error: "Check not found." }, 404);
-  const body = await request.json().catch(() => ({})) as { retry?: boolean };
-  if (body.retry) {
+  const body = await request.json().catch(() => ({})) as { retry?: boolean; pageId?: string };
+  if (body.retry && body.pageId) {
     await sql(
-      `update pages set read_status = 'pending', error = null, read_started_at = null
-       where check_id = $1 and read_status in ('error', 'reading')`,
+      `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null
+       where check_id = $1 and id = $2 and read_status = 'error'`,
+      [id, body.pageId],
+    );
+  } else if (body.retry) {
+    await sql(
+      `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null
+       where check_id = $1 and read_status = 'error'`,
       [id],
     );
   }
   try {
-    const result = await readNextPage(id, identity.stage);
+    const result = await readNextPage(id, identity.stage, body.pageId);
     return json(result);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not read the next page.";

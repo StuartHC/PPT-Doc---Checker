@@ -74,6 +74,17 @@ export function compareShipment(input: CompareInput): CheckResult {
     }
   }
 
+  for (const doc of input.uploaded ?? []) {
+    if (doc.read) continue;
+    if (findings.some((item) => item.messageEn === `${doc.filename} has not been read yet.`)) continue;
+    findings.push(finding({
+      severity: "unreadable",
+      field: doc.role,
+      messageEn: `${doc.filename} has not been read yet.`,
+      messageEs: `${doc.filename} aún no se ha leído.`,
+    }));
+  }
+
   if (exportCert.length === 0) {
     return finish(findings, []);
   }
@@ -1091,15 +1102,26 @@ function requireDoc(
   role: string,
   en: string,
   es: string,
-  uploaded?: { role: string; read: boolean }[],
+  uploaded?: { role: string; read: boolean; filename?: string }[],
 ) {
   if (docs.length === 0) {
-    const waiting = uploaded?.some((doc) => doc.role === role && !doc.read);
+    const waiting = uploaded?.filter((doc) => doc.role === role && !doc.read) ?? [];
+    if (waiting.length) {
+      for (const doc of waiting) {
+        findings.push(finding({
+          severity: "unreadable",
+          field: role,
+          messageEn: `${doc.filename || en} has not been read yet.`,
+          messageEs: `${doc.filename || es} aún no se ha leído.`,
+        }));
+      }
+      return;
+    }
     findings.push(finding({
-      severity: waiting ? "unreadable" : "missing",
+      severity: "missing",
       field,
-      messageEn: waiting ? `The ${en} has not been read yet.` : `The ${en} is missing.`,
-      messageEs: waiting ? `El ${es} aún no se ha leído.` : `Falta el ${es}.`,
+      messageEn: `The ${en} is missing.`,
+      messageEs: `Falta el ${es}.`,
     }));
   }
 }

@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { MAX_FILE_BYTES, UPLOAD_CHUNK_BYTES } from "./limits";
+import { MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES } from "./limits";
 import { logEvent, safeError } from "./log";
-import { countUploadPages, renderUploadPage } from "./pages";
-import { betterPage, nextRotation, pageNeedsAnotherLook, readPageImage } from "./reader";
+import { countUploadPages, renderUploadPage, rotateJpeg } from "./pages";
+import { betterPage, nextRotation, pageNeedsAnotherLook, pollDeferredRead, readerModel, startDeferredRead } from "./reader";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
@@ -49,6 +49,11 @@ export interface PageRow {
   extraction_json: PageRead | null;
   error: string | null;
   text_layer: string | null;
+  read_attempt: number;
+  read_model: string | null;
+  read_duration_ms: number | null;
+  read_http_status: number | null;
+  read_error_type: string | null;
 }
 
 const ROLES: DocRole[] = ["passport", "cvs", "awb", "permit", "other", "export_certificate", "anexo_c"];
@@ -112,7 +117,8 @@ export async function listDocuments(checkId: string): Promise<DocumentRow[]> {
 
 export async function listPages(checkId: string): Promise<PageRow[]> {
   return sql<PageRow>(
-    `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer
+    `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
+            read_attempt, read_model, read_duration_ms, read_http_status, read_error_type
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -339,52 +345,91 @@ export async function deleteDocument(checkId: string, documentId: string, stage:
   await touch(checkId, "draft");
 }
 
-export async function readNextPage(checkId: string, stage: string): Promise<{
+export async function readNextPage(checkId: string, stage: string, onlyPageId?: string): Promise<{
   done: boolean;
   pageId?: string;
   pageNumber?: number;
+  pageCount?: number;
   documentId?: string;
   filename?: string;
   role?: DocRole;
+  pagesDone?: number;
+  pagesTotal?: number;
+  waiting?: boolean;
+  failures?: { filename: string; pageNumber: number; error: string }[];
   error?: string;
 }> {
   const check = await getCheck(checkId, stage);
   if (!check) throw new Error("Check not found.");
-  // A hosted request that dies leaves the page marked reading. The client only
-  // asks for the next page after the previous request has finished or failed,
-  // so any page still marked reading can be resumed.
+  const deadline = Date.now() + READ_REQUEST_BUDGET_MS;
   await sql(
     `update pages set read_status = 'pending', read_started_at = null
-     where check_id = $1 and read_status = 'reading'`,
+     where check_id = $1 and read_status = 'reading' and deferred_id is null`,
     [checkId],
   );
-  const pending = await sql<PageRow & {
-    role: DocRole;
-    filename: string;
-    image_jpeg: Buffer | Uint8Array;
-    read_attempt: number;
-    read_rotation: number;
-  }>(
+
+  const pages = await loadReadPages(checkId);
+  const inFlight = pages.filter((page) => page.read_status === "reading" && page.deferred_id);
+  for (const page of inFlight) {
+    if (Date.now() > deadline) break;
+    await pollOne(page);
+  }
+
+  const afterPoll = await loadReadPages(checkId);
+  const active = afterPoll.filter((page) => page.read_status === "reading" && page.deferred_id).length;
+  const starters = afterPoll.filter((page) => page.read_status === "pending" && (!onlyPageId || page.id === onlyPageId));
+  for (const page of starters.slice(0, Math.max(0, READ_PARALLEL - active))) {
+    if (Date.now() > deadline) break;
+    await startOne(page);
+  }
+
+  const latest = await loadReadPages(checkId);
+  const total = latest.length;
+  const doneCount = latest.filter((page) => page.read_status === "read").length;
+  const failures = latest
+    .filter((page) => page.read_status === "error")
+    .map((page) => ({ filename: page.filename, pageNumber: page.page_number, error: page.error || "Could not read this page." }));
+  const remaining = latest.filter((page) => page.read_status === "pending" || page.read_status === "reading");
+  const current = remaining[0] ?? latest.find((page) => page.read_status === "error");
+  if (remaining.length === 0) await finishDocuments(checkId);
+  else await touch(checkId, "reading");
+  return {
+    done: remaining.length === 0,
+    waiting: remaining.some((page) => page.read_status === "reading"),
+    pageId: current?.id,
+    pageNumber: current?.page_number,
+    pageCount: current ? latest.filter((page) => page.document_id === current.document_id).length : undefined,
+    documentId: current?.document_id,
+    filename: current?.filename,
+    role: current?.role,
+    pagesDone: doneCount,
+    pagesTotal: total,
+    failures,
+  };
+}
+
+type ReadPage = PageRow & {
+  role: DocRole;
+  filename: string;
+  image_jpeg: Buffer | Uint8Array;
+  read_rotation: number;
+  deferred_id: string | null;
+  read_started_ms: number | null;
+};
+
+async function loadReadPages(checkId: string): Promise<ReadPage[]> {
+  return sql<ReadPage>(
     `select p.id, p.document_id, p.check_id, p.page_number, p.width, p.height, p.read_status,
             p.extraction_json, p.error, p.text_layer, p.image_jpeg, p.read_attempt, p.read_rotation,
-            d.role, d.filename
+            p.deferred_id, p.read_started_ms, d.role, d.filename
      from pages p join documents d on d.id = p.document_id
-     where p.check_id = $1 and p.read_status = 'pending'
-     order by d.created_at, p.page_number
-     limit 1`,
+     where p.check_id = $1
+     order by d.created_at, p.page_number`,
     [checkId],
   );
-  const page = pending[0];
-  if (!page) {
-    const preparing = (await listDocuments(checkId)).some((doc) => (doc.page_count ?? 0) > 0 && doc.read_status === "preparing");
-    if (preparing) return { done: false, error: "Some pages are still being prepared." };
-    await finishDocuments(checkId);
-    return { done: true };
-  }
-  await sql(
-    `update pages set read_status = 'reading', read_started_at = now() where id = $1 and read_status = 'pending'`,
-    [page.id],
-  );
+}
+
+async function startOne(page: ReadPage) {
   const started = Date.now();
   try {
     const siblingText = page.role === "permit" || page.role === "awb"
@@ -396,103 +441,97 @@ export async function readNextPage(checkId: string, stage: string): Promise<{
     const textRead = siblingText
       ? pageFromText(siblingText, page.page_number, page.id, page.document_id, page.role)
       : null;
-    const extraction = await readWithFallback(page, textRead);
-    const previous = page.extraction_json;
-    const best = betterPage(previous, extraction, page.role);
-    const attempt = (page.read_attempt ?? 0) + 1;
-    const keepLooking = pageNeedsAnotherLook(best, page.role) && attempt < 4 && !(textRead && !textMissingField(textRead, page.role));
-    if (keepLooking) {
+    if (textRead && !textMissingField(textRead, page.role)) {
       await sql(
-        `update pages set read_status = 'pending', extraction_json = $2::jsonb, read_attempt = $3, read_rotation = $4, read_started_at = null, error = null where id = $1`,
-        [page.id, JSON.stringify(best), attempt, nextRotation(attempt)],
+        `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_model = 'text', read_duration_ms = $3, read_http_status = 200, read_error_type = null where id = $1`,
+        [page.id, JSON.stringify(textRead), Date.now() - started],
       );
-      logEvent("page_read", {
-        status: "retry",
-        durationMs: Date.now() - started,
-        pageNumber: page.page_number,
-        role: page.role,
-      });
-      return {
-        done: false,
-        pageId: page.id,
-        pageNumber: page.page_number,
-        documentId: page.document_id,
-        filename: page.filename,
-        role: page.role,
-      };
+      return;
     }
-    await sql(
-      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_started_at = null, read_attempt = $3 where id = $1`,
-      [page.id, JSON.stringify(best), attempt],
-    );
-    logEvent("page_read", {
-      status: "ok",
-      durationMs: Date.now() - started,
-      pageNumber: page.page_number,
-      role: page.role,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Could not read this page.";
-    await sql(
-      `update pages set read_status = 'error', error = $2, read_started_at = null where id = $1`,
-      [page.id, message.slice(0, 500)],
-    );
-    await finishDocuments(checkId);
-    await touch(checkId, "needs_look");
-    logEvent("page_read", {
-      status: "error",
-      durationMs: Date.now() - started,
-      pageNumber: page.page_number,
-      role: page.role,
-      modelError: safeError(error),
-    });
-    return {
-      done: false,
-      pageId: page.id,
-      pageNumber: page.page_number,
-      documentId: page.document_id,
-      filename: page.filename,
-      role: page.role,
-      error: message,
-    };
-  }
-  const left = await sql<{ n: string }>(
-    `select count(*)::text as n from pages where check_id = $1 and read_status in ('pending', 'reading')`,
-    [checkId],
-  );
-  if (left[0]?.n === "0") await finishDocuments(checkId);
-  else await touch(checkId, "reading");
-  return {
-    done: left[0]?.n === "0",
-    pageId: page.id,
-    pageNumber: page.page_number,
-    documentId: page.document_id,
-    filename: page.filename,
-    role: page.role,
-  };
-}
-
-async function readWithFallback(
-  page: PageRow & { role: DocRole; filename: string; image_jpeg: Buffer | Uint8Array; read_rotation?: number },
-  textRead: PageRead | null,
-): Promise<PageRead> {
-  if (textRead && !textMissingField(textRead, page.role)) return textRead;
-  try {
+    const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
     const rotation = page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270 ? page.read_rotation : 0;
-    const vision = await readPageImage({
-      jpeg: Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg),
+    const image = rotation ? await rotateJpeg(jpeg, rotation) : jpeg;
+    const job = await startDeferredRead({
+      jpeg: image,
       pageNumber: page.page_number,
       pageId: page.id,
       documentId: page.document_id,
       roleHint: page.role,
       filename: page.filename,
-      rotation,
+      rotation: 0,
     });
-    return textRead ? fillMissing(textRead, vision) : vision;
+    await sql(
+      `update pages set read_status = 'reading', deferred_id = $2, read_started_at = now(), read_started_ms = $3,
+              read_model = $4, read_http_status = $5, read_attempt = read_attempt + 1, error = null, read_error_type = null
+       where id = $1`,
+      [page.id, job.requestId, Date.now(), readerModel(), job.httpStatus],
+    );
   } catch (error) {
-    if (textRead && (textRead.awbNumber || textRead.permitNumber || textRead.pets[0]?.microchip)) return textRead;
-    throw error;
+    await markPageError(page, error, started);
   }
+}
+
+async function pollOne(page: ReadPage) {
+  if (!page.deferred_id) return;
+  const started = page.read_started_ms ?? Date.now();
+  try {
+    const polled = await pollDeferredRead(page.deferred_id, {
+      pageNumber: page.page_number,
+      pageId: page.id,
+      documentId: page.document_id,
+    });
+    if (!polled.ready) {
+      await sql(`update pages set read_http_status = $2 where id = $1`, [page.id, polled.httpStatus || page.read_http_status]);
+      return;
+    }
+    const siblingText = page.role === "permit" || page.role === "awb"
+      ? (await sql<{ text_layer: string | null }>(
+          `select text_layer from pages where document_id = $1 order by page_number`,
+          [page.document_id],
+        )).map((row) => row.text_layer ?? "").join("\n")
+      : page.text_layer;
+    const textRead = siblingText
+      ? pageFromText(siblingText, page.page_number, page.id, page.document_id, page.role)
+      : null;
+    const merged = textRead ? fillMissing(textRead, polled.page) : polled.page;
+    const previous = page.extraction_json;
+    const best = betterPage(previous, merged, page.role);
+    const attempt = page.read_attempt ?? 1;
+    const keepLooking = pageNeedsAnotherLook(best, page.role) && attempt < 4;
+    if (keepLooking) {
+      await sql(
+        `update pages set read_status = 'pending', extraction_json = $2::jsonb, read_rotation = $3, deferred_id = null,
+                read_started_at = null, read_duration_ms = $4, read_http_status = 200, error = null where id = $1`,
+        [page.id, JSON.stringify(best), nextRotation(attempt), Date.now() - started],
+      );
+      return;
+    }
+    await sql(
+      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, deferred_id = null,
+              read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null where id = $1`,
+      [page.id, JSON.stringify(best), Date.now() - started],
+    );
+  } catch (error) {
+    await markPageError(page, error, started);
+  }
+}
+
+async function markPageError(page: ReadPage, error: unknown, started: number) {
+  const message = error instanceof Error ? error.message : "Could not read this page.";
+  const errorType = error && typeof error === "object" && "errorType" in error ? String((error as { errorType?: string }).errorType ?? "error") : "error";
+  const httpStatus = error && typeof error === "object" && "httpStatus" in error ? Number((error as { httpStatus?: number }).httpStatus ?? 0) : null;
+  await sql(
+    `update pages set read_status = 'error', error = $2, deferred_id = null, read_started_at = null,
+            read_duration_ms = $3, read_http_status = $4, read_error_type = $5, read_model = $6 where id = $1`,
+    [page.id, message.slice(0, 500), Date.now() - started, httpStatus, errorType, readerModel()],
+  );
+  logEvent("page_read", {
+    status: "error",
+    durationMs: Date.now() - started,
+    pageNumber: page.page_number,
+    role: page.role,
+    modelError: safeError(error),
+  });
 }
 
 function textMissingField(page: PageRead, role: DocRole): boolean {

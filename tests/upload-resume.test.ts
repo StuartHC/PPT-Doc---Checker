@@ -63,6 +63,6 @@ test("an uploaded paper that has not been read is not reported as missing", () =
     uploaded: [{ role: "passport", read: false, filename: "passport.pdf" }],
   });
   assert.equal(result.outcome, "needs_look");
-  assert.ok(result.findings.some((item) => item.field === "passport" && /has not been read yet/.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => /passport\.pdf has not been read yet/.test(item.messageEn)));
   assert.equal(result.findings.some((item) => item.field === "passport" && /missing/.test(item.messageEn)), false);
 });

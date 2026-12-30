@@ -1,4 +1,4 @@
-import { MODEL_CALL_BUDGET_MS } from "./limits";
+import { DEFERRED_POLL_BUDGET_MS, DEFERRED_START_BUDGET_MS } from "./limits";
 import { logEvent, safeError } from "./log";
 import { rotateJpeg, shrinkForModel } from "./pages";
 import type { Confidence, PageRead } from "./types";
@@ -111,11 +111,19 @@ export function readerModel(): string {
 }
 
 export function readerStatus(): { configured: boolean; model: string; endpoint: string } {
-  return { configured: readerConfigured(), model: readerModel(), endpoint: "https://api.grok.com/v1/responses" };
+  return { configured: readerConfigured(), model: readerModel(), endpoint: `${apiBase()}/chat/completions` };
 }
 
 function apiKey(): string {
   return process.env.XAI_API_KEY?.trim() || process.env.GROK_API_KEY?.trim() || "";
+}
+
+function apiBase(): string {
+  return process.env.GROK_API_BASE?.trim().replace(/\/$/, "") || "https://api.grok.com/v1";
+}
+
+export function readerEffort(): string {
+  return process.env.XAI_REASONING_EFFORT?.trim() || "high";
 }
 
 export function pageNeedsAnotherLook(page: PageRead, role: string): boolean {
@@ -134,6 +142,133 @@ export function nextRotation(attempt: number): 0 | 90 | 180 | 270 {
   return 180;
 }
 
+export async function startDeferredRead(args: {
+  jpeg: Buffer;
+  pageNumber: number;
+  pageId: string;
+  documentId: string;
+  roleHint: string;
+  filename: string;
+  rotation?: 0 | 90 | 180 | 270;
+}): Promise<{ requestId: string; httpStatus: number }> {
+  if (!readerConfigured() && !process.env.GROK_API_BASE) {
+    throw Object.assign(new Error("The document reader is not configured. A Grok API key is required."), { errorType: "not_configured" });
+  }
+  const rotation = args.rotation ?? 0;
+  const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
+  const image = await shrinkForModel(jpeg);
+  const prompt = [
+    `Staff filed this upload as: ${args.roleHint}.`,
+    `File name: ${args.filename}. Page ${args.pageNumber}.`,
+    "Read this page independently. Transcribe the values that are actually visible.",
+    "For each important field you fill, set fieldConfidence to high, medium, low, or unreadable.",
+    "Important fields include microchip, rabies date, rabies batch, vaccine name, manufacturer, breed, sex, date of birth, species, owner, AWB number, departure date, destination, certificate number, permit validity, and parasite treatment dates.",
+  ].join(" ");
+  const body = {
+    model: readerModel(),
+    deferred: true,
+    reasoning_effort: readerEffort(),
+    messages: [
+      { role: "system", content: SYSTEM },
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${image.toString("base64")}`, detail: "high" } },
+          { type: "text", text: prompt },
+        ],
+      },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "page_read", schema: SCHEMA, strict: true },
+    },
+  };
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase()}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey() || "stand-in"}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(DEFERRED_START_BUDGET_MS),
+    });
+  } catch (error) {
+    logEvent("deferred_start", {
+      status: "timeout_or_network",
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: safeError(error),
+    });
+    throw Object.assign(new Error("The document reader did not accept this page in time."), { errorType: "start_timeout", httpStatus: 0 });
+  }
+  if (!response.ok) {
+    await response.text();
+    logEvent("deferred_start", {
+      status: response.status,
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: `reader status ${response.status}`,
+    });
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as { request_id?: string };
+  if (!payload.request_id) {
+    throw Object.assign(new Error("The document reader did not return a job id."), { errorType: "missing_job", httpStatus: response.status });
+  }
+  logEvent("deferred_start", {
+    status: response.status,
+    durationMs: Date.now() - started,
+    pageNumber: args.pageNumber,
+  });
+  return { requestId: payload.request_id, httpStatus: response.status };
+}
+
+export async function pollDeferredRead(
+  requestId: string,
+  args: { pageNumber: number; pageId: string; documentId: string },
+): Promise<{ ready: false; httpStatus: number } | { ready: true; httpStatus: number; page: PageRead }> {
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase()}/chat/deferred-completion/${encodeURIComponent(requestId)}`, {
+      headers: { Authorization: `Bearer ${apiKey() || "stand-in"}` },
+      signal: AbortSignal.timeout(DEFERRED_POLL_BUDGET_MS),
+    });
+  } catch (error) {
+    logEvent("deferred_poll", {
+      status: "timeout_or_network",
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: safeError(error),
+    });
+    return { ready: false, httpStatus: 0 };
+  }
+  if (response.status === 202) {
+    logEvent("deferred_poll", { status: 202, durationMs: Date.now() - started, pageNumber: args.pageNumber });
+    return { ready: false, httpStatus: 202 };
+  }
+  if (!response.ok) {
+    await response.text();
+    logEvent("deferred_poll", {
+      status: response.status,
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: `reader status ${response.status}`,
+    });
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as {
+    choices?: { message?: { content?: string | null } }[];
+  };
+  const text = payload.choices?.[0]?.message?.content ?? "";
+  const parsed = parseJson(text);
+  logEvent("deferred_poll", { status: 200, durationMs: Date.now() - started, pageNumber: args.pageNumber });
+  return { ready: true, httpStatus: 200, page: normalizePage(parsed, args) };
+}
+
 export async function readPageImage(args: {
   jpeg: Buffer;
   pageNumber: number;
@@ -143,95 +278,13 @@ export async function readPageImage(args: {
   filename: string;
   rotation?: 0 | 90 | 180 | 270;
 }): Promise<PageRead> {
-  if (!readerConfigured()) {
-    throw new Error("The document reader is not configured. A Grok API key is required.");
+  const started = await startDeferredRead(args);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    const polled = await pollDeferredRead(started.requestId, args);
+    if (polled.ready) return polled.page;
+    await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  const rotation = args.rotation ?? 0;
-  const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
-  return callModel(jpeg, args);
-}
-
-async function callModel(
-  jpeg: Buffer,
-  args: { pageNumber: number; pageId: string; documentId: string; roleHint: string; filename: string },
-): Promise<PageRead> {
-  const image = await shrinkForModel(jpeg);
-  const prompt = [
-    `Staff filed this upload as: ${args.roleHint}.`,
-    `File name: ${args.filename}. Page ${args.pageNumber}.`,
-    "Read this page independently. Transcribe the values that are actually visible.",
-    "For each important field you fill, set fieldConfidence to high, medium, low, or unreadable.",
-    "Important fields include microchip, rabies date, rabies batch, vaccine name, manufacturer, breed, sex, date of birth, species, owner, AWB number, departure date, destination, certificate number, permit validity, and parasite treatment dates.",
-  ].join(" ");
-
-  const body = {
-    model: readerModel(),
-    input: [
-      { role: "system", content: SYSTEM },
-      {
-        role: "user",
-        content: [
-          { type: "input_image", image_url: `data:image/jpeg;base64,${image.toString("base64")}`, detail: "high" },
-          { type: "input_text", text: prompt },
-        ],
-      },
-    ],
-    text: {
-      format: {
-        type: "json_schema",
-        name: "page_read",
-        schema: SCHEMA,
-        strict: true,
-      },
-    },
-  };
-
-  const started = Date.now();
-  let response: Response;
-  try {
-    response = await fetch("https://api.grok.com/v1/responses", {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey()}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(MODEL_CALL_BUDGET_MS),
-    });
-  } catch (error) {
-    logEvent("model_call", {
-      status: "timeout_or_network",
-      durationMs: Date.now() - started,
-      pageNumber: args.pageNumber,
-      modelError: safeError(error),
-    });
-    throw new Error("The document reader took too long. The pages already read were kept.");
-  }
-  if (!response.ok) {
-    await response.text();
-    logEvent("model_call", {
-      status: response.status,
-      durationMs: Date.now() - started,
-      pageNumber: args.pageNumber,
-      modelError: `reader status ${response.status}`,
-    });
-    throw new Error(`Document reader failed (${response.status}).`);
-  }
-  logEvent("model_call", {
-    status: response.status,
-    durationMs: Date.now() - started,
-    pageNumber: args.pageNumber,
-  });
-  const payload = await response.json() as {
-    output_text?: string;
-    output?: { type?: string; content?: { type?: string; text?: string }[] }[];
-  };
-  const text = payload.output_text || payload.output
-    ?.flatMap((item) => item.content ?? [])
-    .map((part) => part.text ?? "")
-    .join("") || "";
-  const parsed = parseJson(text);
-  return normalizePage(parsed, args);
+  throw new Error("The document reader is still working.");
 }
 
 function parseJson(text: string): Record<string, unknown> {
