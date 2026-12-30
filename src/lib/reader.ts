@@ -19,7 +19,7 @@ const SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: [
-    "readable", "orientation", "docKind", "historical", "certificateNumber", "awbNumber",
+    "readable", "orientation", "rotateNeeded", "docKind", "historical", "certificateNumber", "awbNumber",
     "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
     "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
     "permitPort", "pets", "notes", "fieldConfidence",
@@ -27,6 +27,7 @@ const SCHEMA = {
   properties: {
     readable: { type: "boolean" },
     orientation: { type: "string", enum: ["upright", "rotated", "unknown"] },
+    rotateNeeded: { type: "integer", enum: [0, 90, 180, 270] },
     docKind: { type: "string" },
     historical: { type: "boolean" },
     certificateNumber: { type: ["string", "null"] },
@@ -123,11 +124,59 @@ function apiBase(): string {
 }
 
 export function readerEffort(): string {
-  return process.env.XAI_REASONING_EFFORT?.trim() || "high";
+  return process.env.XAI_REASONING_EFFORT?.trim() || "low";
 }
 
-export function pageNeedsAnotherLook(page: PageRead, role: string): boolean {
-  return !page.readable || page.orientation === "rotated" || weakCritical(page, role);
+export function fallbackAfterTimeout(effort: string, fallback: string | null): { effort: string; fallback: string } | null {
+  const lower = lowerEffort(effort);
+  if (lower) return { effort: lower, fallback: "lower effort" };
+  if (fallback !== "split halves") return { effort, fallback: "split halves" };
+  return null;
+}
+
+export function lowerEffort(effort: string): string | null {
+  if (effort === "xhigh") return "high";
+  if (effort === "high") return "medium";
+  if (effort === "medium") return "low";
+  return null;
+}
+
+export function pageNeedsAnotherLook(page: PageRead, _role: string): boolean {
+  if (!page.readable) return true;
+  const weakVisible = Object.entries(page.fieldConfidence).some(([key, value]) => {
+    if (value !== "low" && value !== "unreadable") return false;
+    return fieldPresent(page, key);
+  });
+  if (weakVisible) return true;
+  const sideways = page.orientation === "rotated" || (page.rotateNeeded ?? 0) !== 0;
+  return sideways && !pageConfident(page);
+}
+
+function fieldPresent(page: PageRead, key: string): boolean {
+  const top = page[key as keyof PageRead];
+  if (typeof top === "string" && top.trim()) return true;
+  return page.pets.some((pet) => {
+    const value = pet[key as keyof typeof pet];
+    return typeof value === "string" && value.trim();
+  });
+}
+
+function pageConfident(page: PageRead): boolean {
+  const marks = Object.values(page.fieldConfidence);
+  if (!marks.length) return page.readable;
+  return marks.every((value) => value === "high" || value === "medium");
+}
+
+export function usableRead(page: PageRead | null | undefined): boolean {
+  if (!page) return false;
+  return Boolean(
+    page.pets.some((pet) => pet.microchip || pet.name || pet.breed || pet.rabies.length)
+    || page.awbNumber
+    || page.certificateNumber
+    || page.permitNumber
+    || page.consignee
+    || page.readable,
+  );
 }
 
 export function betterPage(current: PageRead | null, next: PageRead, role: string): PageRead {
@@ -150,7 +199,8 @@ export async function startDeferredRead(args: {
   roleHint: string;
   filename: string;
   rotation?: 0 | 90 | 180 | 270;
-}): Promise<{ requestId: string; httpStatus: number }> {
+  effort?: string;
+}): Promise<{ requestId: string; httpStatus: number; effort: string }> {
   if (!readerConfigured() && !process.env.GROK_API_BASE) {
     throw Object.assign(new Error("The document reader is not configured. A Grok API key is required."), { errorType: "not_configured" });
   }
@@ -167,7 +217,7 @@ export async function startDeferredRead(args: {
   const body = {
     model: readerModel(),
     deferred: true,
-    reasoning_effort: readerEffort(),
+    reasoning_effort: args.effort || readerEffort(),
     messages: [
       { role: "system", content: SYSTEM },
       {
@@ -223,13 +273,13 @@ export async function startDeferredRead(args: {
     durationMs: Date.now() - started,
     pageNumber: args.pageNumber,
   });
-  return { requestId: payload.request_id, httpStatus: response.status };
+  return { requestId: payload.request_id, httpStatus: response.status, effort: args.effort || readerEffort() };
 }
 
 export async function pollDeferredRead(
   requestId: string,
   args: { pageNumber: number; pageId: string; documentId: string },
-): Promise<{ ready: false; httpStatus: number } | { ready: true; httpStatus: number; page: PageRead }> {
+): Promise<{ ready: false; httpStatus: number } | { ready: true; httpStatus: number; page: PageRead; promptTokens: number | null; completionTokens: number | null }> {
   const started = Date.now();
   let response: Response;
   try {
@@ -262,11 +312,18 @@ export async function pollDeferredRead(
   }
   const payload = await response.json() as {
     choices?: { message?: { content?: string | null } }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
   };
   const text = payload.choices?.[0]?.message?.content ?? "";
   const parsed = parseJson(text);
   logEvent("deferred_poll", { status: 200, durationMs: Date.now() - started, pageNumber: args.pageNumber });
-  return { ready: true, httpStatus: 200, page: normalizePage(parsed, args) };
+  return {
+    ready: true,
+    httpStatus: 200,
+    page: normalizePage(parsed, args),
+    promptTokens: payload.usage?.prompt_tokens ?? null,
+    completionTokens: payload.usage?.completion_tokens ?? null,
+  };
 }
 
 export async function readPageImage(args: {
@@ -309,6 +366,7 @@ function normalizePage(
     documentId: args.documentId,
     readable: raw.readable !== false,
     orientation: raw.orientation === "rotated" || raw.orientation === "upright" ? raw.orientation : "unknown",
+    rotateNeeded: raw.rotateNeeded === 90 || raw.rotateNeeded === 180 || raw.rotateNeeded === 270 ? raw.rotateNeeded : 0,
     docKind: typeof raw.docKind === "string" ? raw.docKind : "unknown",
     historical: raw.historical === true,
     certificateNumber: str(raw.certificateNumber),
@@ -383,18 +441,8 @@ function conf(value: unknown): Confidence {
 }
 
 function weakCritical(page: PageRead, role: string): boolean {
-  if (!page.readable) return true;
-  const low = (key: string) => {
-    const marked = page.fieldConfidence[key];
-    return marked === "low" || marked === "unreadable";
-  };
-  if (role === "export_certificate" || role === "passport" || role === "cvs") {
-    const chip = page.pets.some((pet) => pet.microchip);
-    if (!chip || low("microchip")) return true;
-  }
-  if (role === "awb" && (!page.awbNumber || low("awbNumber"))) return true;
-  if (role === "permit" && (!page.permitValidUntil || low("permitValidUntil"))) return true;
-  return false;
+  void role;
+  return pageNeedsAnotherLook(page, role);
 }
 
 function score(page: PageRead, role: string): number {

@@ -19,14 +19,12 @@ function looksLikePermit(text: string): boolean {
 function readAwb(text: string, pageNumber: number, pageId: string, documentId: string): PageRead {
   const awb = text.match(/\b(\d{3}-\d{8})\b/)?.[1] ?? null;
   const airports = [...text.matchAll(/\b([A-Z][A-Za-z]+(?:\s+[A-Za-z]+)?)\s*\(([A-Z]{3})\)/g)].map((match) => `${match[1]} (${match[2]})`);
-  const dest = text.match(/Airport of Destination\s+([A-Z][A-Za-z ()]{2,40})/i)?.[1]?.trim()
-    ?? (airports.length >= 2 ? airports[airports.length - 1] : null)
-    ?? text.match(/\b(DUBAI\s*\(DXB\)|ABU DHABI\s*\(AUH\)|DXB|AUH)\b/i)?.[1]
-    ?? null;
-  const dep = text.match(/Airport of Departure[^\n]{0,40}?([A-Z][A-Za-z]+\s*\([A-Z]{3}\))/i)?.[1]?.trim()
-    ?? (airports.length >= 1 ? airports[0] : null)
-    ?? text.match(/\b(MADRID\s*\(MAD\)|BARCELONA\s*\(BCN\)|MALAGA\s*\(AGP\)|MAD|BCN|AGP)\b/i)?.[1]
-    ?? null;
+  const dest = airportValue(airportAfter(text, "Airport of Destination"))
+    ?? airportValue(airports.length >= 2 ? airports[airports.length - 1] : null)
+    ?? airportValue(text.match(/\b(DUBAI\s*\(DXB\)|ABU DHABI\s*\(AUH\))\b/i)?.[1] ?? null);
+  const dep = airportValue(airportAfter(text, "Airport of Departure"))
+    ?? airportValue(airports.length >= 1 ? airports[0] : null)
+    ?? airportValue(text.match(/\b(MADRID\s*\(MAD\)|BARCELONA\s*\(BCN\)|MALAGA\s*\(AGP\))\b/i)?.[1] ?? null);
   const flight = text.match(/\b[A-Z0-9]{2}\s*\d{1,4}\s*\((\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\)/i)?.[1]
     ?? text.match(/Requested Flight\/Date[\s\S]{0,40}?(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i)?.[1]
     ?? null;
@@ -60,9 +58,10 @@ function readPermit(text: string, pageNumber: number, pageId: string, documentId
   const arrival = text.match(/(\d{1,2}-\d{1,2}-\d{4})\s+Expected Date of Arrival/i)?.[1]
     ?? text.match(/Expected Date of Arrival\s+(\d{1,2}-\d{1,2}-\d{4})/i)?.[1]
     ?? null;
-  const port = text.match(/([A-Za-z ]+airport)\s+Port of Entry/i)?.[1]?.trim()
+  const portRaw = text.match(/([A-Za-z ]+airport)\s+Port of Entry/i)?.[1]?.trim()
     ?? text.match(/Port of Entry\s+([A-Za-z ]+?)(?:\s+Class|\s+Shipping|$)/i)?.[1]?.trim()
     ?? null;
+  const port = portRaw && !/class|shipping|permit|date|dogs|cats/i.test(portRaw) ? portRaw : null;
   const chip = text.match(/\b(\d{3}\s+\d{3}\s+\d{3}\s+\d{3}\s+\d{3})\b/)?.[1]
     ?? text.match(/\b(\d{15})\b/)?.[1]
     ?? null;
@@ -96,6 +95,28 @@ function readPermit(text: string, pageNumber: number, pageId: string, documentId
     }] : [],
     notes: "Read from the import permit text layer.",
   });
+}
+
+const LABEL = /requested flight|amount of insurance|airport of destination|airport of departure|account number|issuing carrier/i;
+
+export function airportValue(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const trimmed = value.replace(/\s+/g, " ").trim();
+  if (!trimmed || LABEL.test(trimmed)) return null;
+  if (/\([A-Z]{3}\)/.test(trimmed) || /\b(DXB|AUH|MAD|BCN|AGP|DOH)\b/.test(trimmed)) return trimmed;
+  if (/dubai|abu dhabi|madrid|barcelona|malaga|doha/i.test(trimmed)) return trimmed;
+  return null;
+}
+
+function airportAfter(text: string, label: string): string | null {
+  const from = text.toLowerCase().indexOf(label.toLowerCase());
+  if (from < 0) return null;
+  const rest = text.slice(from + label.length, from + label.length + 280);
+  const named = [...rest.matchAll(/\b([A-Z][A-Za-z]+)\s*\(([A-Z]{3})\)/g)].map((match) => `${match[1]} (${match[2]})`);
+  if (/destination/i.test(label) && named.length >= 2) return named[1];
+  if (named.length) return named[0];
+  const code = rest.match(/\b(DXB|AUH|MAD|BCN|AGP|DOH)\b/);
+  return code ? code[1] : null;
 }
 
 function withYear(flight: string, executed: string): string {

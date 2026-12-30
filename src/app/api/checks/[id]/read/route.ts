@@ -13,7 +13,15 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const { id } = await context.params;
   const check = await getCheck(id, identity.stage);
   if (!check) return json({ error: "Check not found." }, 404);
-  const body = await request.json().catch(() => ({})) as { retry?: boolean; pageId?: string };
+  const body = await request.json().catch(() => ({})) as { retry?: boolean; pageId?: string; reread?: boolean };
+  if (body.reread) {
+    await sql(
+      `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null, deferred_id_b = null,
+              split_top_json = null, read_fallback = null, extraction_json = null
+       where check_id = $1`,
+      [id],
+    );
+  }
   if (body.retry && body.pageId) {
     await sql(
       `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null

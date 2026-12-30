@@ -36,6 +36,11 @@ type PageInfo = {
   read_duration_ms: number | null;
   read_http_status: number | null;
   read_error_type: string | null;
+  read_effort: string | null;
+  read_fallback: string | null;
+  read_prompt_tokens: number | null;
+  read_completion_tokens: number | null;
+  extraction_json: { pets?: unknown } | null;
 };
 
 type Detail = {
@@ -251,6 +256,18 @@ export function Checker({ checkId }: { checkId?: string }) {
     }
   }
 
+  async function rereadAll() {
+    if (!checkId) return;
+    setBusy(copy.reading);
+    await fetch(`/api/checks/${checkId}/read`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reread: true }),
+    });
+    setBusy("");
+    await readAll(false);
+  }
+
   async function retryPage(pageId: string) {
     if (!checkId) return;
     setBusy(copy.reading);
@@ -447,11 +464,18 @@ export function Checker({ checkId }: { checkId?: string }) {
               const doc = detail.documents.find((item) => item.id === page.document_id);
               return (
                 <p className="small" key={page.id}>
-                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"}
+                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}
                 </p>
               );
             })}
           </details>
+
+          <div style={{ marginTop: 12 }}>
+            <button className="ghost" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => { if (window.confirm(copy.confirmReadAgain)) void rereadAll(); }}>{copy.readAgain}</button>
+          </div>
+          {detail.pages.some((page) => page.read_status === "read") && !result && (
+            <ReviewPanel detail={detail} copy={copy} lang={lang} open={false} focus={null} onToggle={() => undefined} onSaved={() => refreshDetail(checkId)} />
+          )}
 
           {step === 2 && (
             <section className="card">
@@ -707,6 +731,8 @@ function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
   add("owner", fieldLabel("owner", lang), extraction.owner);
   add("consignee", lang === "es" ? "Destinatario" : "Consignee", extraction.consignee);
   add("permitValidUntil", fieldLabel("permit validity", lang), extraction.permitValidUntil);
+  add("permitNumber", lang === "es" ? "Número de permiso" : "Permit number", extraction.permitNumber);
+  add("arrivalDate", fieldLabel("arrival date", lang), extraction.arrivalDate);
   extraction.pets.forEach((pet, index) => {
     const prefix = extraction.pets.length > 1 ? `${lang === "es" ? "Animal" : "Pet"} ${index + 1} ` : "";
     add(`pets.${index}.microchip`, `${prefix}${fieldLabel("microchip", lang)}`, pet.microchip);
@@ -719,6 +745,17 @@ function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
       add(`pets.${index}.rabies.${rabiesIndex}.validUntil`, `${prefix}${fieldLabel("rabies valid until", lang)}`, row.validUntil);
       add(`pets.${index}.rabies.${rabiesIndex}.batch`, `${prefix}${fieldLabel("rabies batch", lang)}`, row.batch);
       add(`pets.${index}.rabies.${rabiesIndex}.vaccineName`, `${prefix}${fieldLabel("rabies vaccine", lang)}`, row.vaccineName);
+      add(`pets.${index}.rabies.${rabiesIndex}.manufacturer`, `${prefix}${fieldLabel("rabies manufacturer", lang)}`, row.manufacturer);
+    });
+    pet.otherVaccines.forEach((row, vaccineIndex) => {
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.vaccineName`, `${prefix}${row.disease || "vaccine"}`, row.vaccineName);
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.dateGiven`, `${prefix}${row.disease || "vaccine"} date`, row.dateGiven);
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.batch`, `${prefix}${row.disease || "vaccine"} batch`, row.batch);
+    });
+    pet.parasites.forEach((row, parasiteIndex) => {
+      add(`pets.${index}.parasites.${parasiteIndex}.product`, `${prefix}${row.kind} product`, row.product);
+      add(`pets.${index}.parasites.${parasiteIndex}.manufacturer`, `${prefix}${row.kind} maker`, row.manufacturer);
+      add(`pets.${index}.parasites.${parasiteIndex}.date`, `${prefix}${row.kind} date`, row.date);
     });
   });
   return rows.filter((row) => row.value || row.path.includes("microchip") || row.path.includes("batch"));
@@ -811,7 +848,11 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
             ))}
           </div>
           <label>{copy.field}</label>
-          <select value={fieldPath} onChange={(event) => setFieldPath(event.target.value)}>
+          <select value={fieldPath} onChange={(event) => {
+            const next = event.target.value;
+            setFieldPath(next);
+            setValue(readings.find((reading) => reading.path === next)?.value ?? "");
+          }}>
             {readings.map((reading) => <option key={reading.path} value={reading.path}>{reading.label}</option>)}
           </select>
           <label>{copy.corrected}</label>

@@ -86,6 +86,20 @@ async function renderPdfPage(bytes: Buffer, pageNumber: number): Promise<Rendere
   };
 }
 
+export async function splitJpegHalves(jpeg: Buffer): Promise<{ top: Buffer; bottom: Buffer }> {
+  const image = sharp(jpeg);
+  const meta = await image.metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  const overlap = Math.round(height * 0.12);
+  const mid = Math.round(height / 2);
+  const topHeight = Math.min(height, mid + overlap);
+  const bottomTop = Math.max(0, mid - overlap);
+  const top = await sharp(jpeg).extract({ left: 0, top: 0, width, height: topHeight }).jpeg({ quality: 85 }).toBuffer();
+  const bottom = await sharp(jpeg).extract({ left: 0, top: bottomTop, width, height: height - bottomTop }).jpeg({ quality: 85 }).toBuffer();
+  return { top, bottom };
+}
+
 export async function rotateJpeg(jpeg: Buffer, degrees: 90 | 180 | 270): Promise<Buffer> {
   return sharp(jpeg).rotate(degrees).jpeg({ quality: 85 }).toBuffer();
 }

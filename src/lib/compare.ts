@@ -31,7 +31,7 @@ import type {
 export interface CompareInput {
   destination: string;
   documents: DocExtraction[];
-  uploaded?: { role: string; read: boolean; filename: string }[];
+  uploaded?: { role: string; read: boolean; filename: string; unreadPages?: number[] }[];
 }
 
 interface SourcePet {
@@ -75,22 +75,16 @@ export function compareShipment(input: CompareInput): CheckResult {
   }
 
   for (const doc of input.uploaded ?? []) {
-    if (doc.read) continue;
-    if (findings.some((item) => item.messageEn === `${doc.filename} has not been read yet.`)) continue;
+    if (!doc.unreadPages?.length) continue;
     findings.push(finding({
       severity: "unreadable",
-      field: doc.role,
-      messageEn: `${doc.filename} has not been read yet.`,
-      messageEs: `${doc.filename} aún no se ha leído.`,
+      field: "page",
+      messageEn: `${doc.filename}: page ${doc.unreadPages.join(", ")} still needs to be read.`,
+      messageEs: `${doc.filename}: falta leer la página ${doc.unreadPages.join(", ")}.`,
     }));
   }
 
   if (exportCert.length === 0) {
-    return finish(findings, []);
-  }
-
-  const unreadRequired = (input.uploaded ?? []).some((doc) => !doc.read && ["passport", "cvs", "awb", "permit", "export_certificate"].includes(doc.role));
-  if (unreadRequired) {
     return finish(findings, []);
   }
 
@@ -1111,8 +1105,8 @@ function requireDoc(
         findings.push(finding({
           severity: "unreadable",
           field: role,
-          messageEn: `${doc.filename || en} has not been read yet.`,
-          messageEs: `${doc.filename || es} aún no se ha leído.`,
+          messageEn: `${doc.filename || en}: some pages still need to be read.`,
+          messageEs: `${doc.filename || es}: aún faltan páginas por leer.`,
         }));
       }
       return;
@@ -1391,8 +1385,8 @@ function finish(findings: Finding[], pets: { label: string; microchip: string | 
   const problems = findings.filter((item) => item.severity === "problem");
   const blockers = findings.filter((item) => item.severity === "unreadable" || item.severity === "missing");
   let outcome: CheckResult["outcome"] = "all_good";
-  if (problems.length) outcome = "problems";
-  else if (blockers.length) outcome = "needs_look";
+  if (blockers.length) outcome = "needs_look";
+  else if (problems.length) outcome = "problems";
   const summaryEn =
     outcome === "all_good"
       ? "All good. Required values match."

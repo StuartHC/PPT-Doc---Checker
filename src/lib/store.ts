@@ -4,8 +4,8 @@ import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
 import { MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES } from "./limits";
 import { logEvent, safeError } from "./log";
-import { countUploadPages, renderUploadPage, rotateJpeg } from "./pages";
-import { betterPage, nextRotation, pageNeedsAnotherLook, pollDeferredRead, readerModel, startDeferredRead } from "./reader";
+import { countUploadPages, renderUploadPage, rotateJpeg, splitJpegHalves } from "./pages";
+import { betterPage, fallbackAfterTimeout, pageNeedsAnotherLook, pollDeferredRead, readerEffort, readerModel, startDeferredRead, usableRead } from "./reader";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
@@ -118,7 +118,8 @@ export async function listDocuments(checkId: string): Promise<DocumentRow[]> {
 export async function listPages(checkId: string): Promise<PageRow[]> {
   return sql<PageRow>(
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
-            read_attempt, read_model, read_duration_ms, read_http_status, read_error_type
+            read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
+            read_effort, read_fallback, read_prompt_tokens, read_completion_tokens
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -414,14 +415,19 @@ type ReadPage = PageRow & {
   image_jpeg: Buffer | Uint8Array;
   read_rotation: number;
   deferred_id: string | null;
+  deferred_id_b: string | null;
   read_started_ms: number | null;
+  read_effort: string | null;
+  read_fallback: string | null;
+  split_top_json: PageRead | null;
 };
 
 async function loadReadPages(checkId: string): Promise<ReadPage[]> {
   return sql<ReadPage>(
     `select p.id, p.document_id, p.check_id, p.page_number, p.width, p.height, p.read_status,
             p.extraction_json, p.error, p.text_layer, p.image_jpeg, p.read_attempt, p.read_rotation,
-            p.deferred_id, p.read_started_ms, d.role, d.filename
+            p.deferred_id, p.deferred_id_b, p.read_started_ms, p.read_effort, p.read_fallback, p.split_top_json,
+            d.role, d.filename
      from pages p join documents d on d.id = p.document_id
      where p.check_id = $1
      order by d.created_at, p.page_number`,
@@ -451,6 +457,35 @@ async function startOne(page: ReadPage) {
     const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
     const rotation = page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270 ? page.read_rotation : 0;
     const image = rotation ? await rotateJpeg(jpeg, rotation) : jpeg;
+    const effort = page.read_effort || readerEffort();
+    if (page.read_fallback === "split halves") {
+      const halves = await splitJpegHalves(image);
+      const top = await startDeferredRead({
+        jpeg: halves.top,
+        pageNumber: page.page_number,
+        pageId: page.id,
+        documentId: page.document_id,
+        roleHint: page.role,
+        filename: page.filename,
+        effort,
+      });
+      const bottom = await startDeferredRead({
+        jpeg: halves.bottom,
+        pageNumber: page.page_number,
+        pageId: page.id,
+        documentId: page.document_id,
+        roleHint: page.role,
+        filename: page.filename,
+        effort,
+      });
+      await sql(
+        `update pages set read_status = 'reading', deferred_id = $2, deferred_id_b = $3, read_started_at = now(), read_started_ms = $4,
+                read_model = $5, read_http_status = $6, read_attempt = read_attempt + 1, read_effort = $7, error = null
+         where id = $1`,
+        [page.id, top.requestId, bottom.requestId, Date.now(), readerModel(), top.httpStatus, effort],
+      );
+      return;
+    }
     const job = await startDeferredRead({
       jpeg: image,
       pageNumber: page.page_number,
@@ -459,16 +494,43 @@ async function startOne(page: ReadPage) {
       roleHint: page.role,
       filename: page.filename,
       rotation: 0,
+      effort,
     });
     await sql(
       `update pages set read_status = 'reading', deferred_id = $2, read_started_at = now(), read_started_ms = $3,
-              read_model = $4, read_http_status = $5, read_attempt = read_attempt + 1, error = null, read_error_type = null
+              read_model = $4, read_http_status = $5, read_attempt = read_attempt + 1, error = null, read_error_type = null,
+              read_effort = $6
        where id = $1`,
-      [page.id, job.requestId, Date.now(), readerModel(), job.httpStatus],
+      [page.id, job.requestId, Date.now(), readerModel(), job.httpStatus, effort],
     );
   } catch (error) {
-    await markPageError(page, error, started);
+    await handleReadFailure(page, error, started);
   }
+}
+
+async function handleReadFailure(page: ReadPage, error: unknown, started: number) {
+  const status = error && typeof error === "object" && "httpStatus" in error ? Number((error as { httpStatus?: number }).httpStatus ?? 0) : 0;
+  const timedOut = status === 504 || status === 0;
+  if (timedOut) {
+    const next = fallbackAfterTimeout(page.read_effort || readerEffort(), page.read_fallback);
+    if (next) {
+      await sql(
+        `update pages set read_status = 'pending', deferred_id = null, deferred_id_b = null, read_effort = $2,
+                read_fallback = $3, read_http_status = $4, read_error_type = 'timeout', read_started_at = null where id = $1`,
+        [page.id, next.effort, next.fallback, status || 504],
+      );
+      return;
+    }
+  }
+  if (usableRead(page.extraction_json)) {
+    await sql(
+      `update pages set read_status = 'read', deferred_id = null, deferred_id_b = null, read_started_at = null,
+              read_http_status = $2, read_error_type = $3, error = null where id = $1`,
+      [page.id, status || null, "kept earlier read"],
+    );
+    return;
+  }
+  await markPageError(page, error, started);
 }
 
 async function pollOne(page: ReadPage) {
@@ -484,6 +546,19 @@ async function pollOne(page: ReadPage) {
       await sql(`update pages set read_http_status = $2 where id = $1`, [page.id, polled.httpStatus || page.read_http_status]);
       return;
     }
+    if (page.deferred_id_b) {
+      if (!page.split_top_json) {
+        await sql(`update pages set split_top_json = $2::jsonb where id = $1`, [page.id, JSON.stringify(polled.page)]);
+        return;
+      }
+      const bottom = await pollDeferredRead(page.deferred_id_b, {
+        pageNumber: page.page_number,
+        pageId: page.id,
+        documentId: page.document_id,
+      });
+      if (!bottom.ready) return;
+      polled.page = mergeHalfReads(page.split_top_json, bottom.page);
+    }
     const siblingText = page.role === "permit" || page.role === "awb"
       ? (await sql<{ text_layer: string | null }>(
           `select text_layer from pages where document_id = $1 order by page_number`,
@@ -496,23 +571,26 @@ async function pollOne(page: ReadPage) {
     const merged = textRead ? fillMissing(textRead, polled.page) : polled.page;
     const previous = page.extraction_json;
     const best = betterPage(previous, merged, page.role);
-    const attempt = page.read_attempt ?? 1;
-    const keepLooking = pageNeedsAnotherLook(best, page.role) && attempt < 4;
-    if (keepLooking) {
+    const turn = best.rotateNeeded === 90 || best.rotateNeeded === 180 || best.rotateNeeded === 270 ? best.rotateNeeded : 0;
+    const sidewaysWeak = (best.orientation === "rotated" || turn !== 0) && pageNeedsAnotherLook(best, page.role);
+    const alreadyTurned = (page.read_rotation ?? 0) !== 0;
+    if (sidewaysWeak && !alreadyTurned && turn) {
       await sql(
         `update pages set read_status = 'pending', extraction_json = $2::jsonb, read_rotation = $3, deferred_id = null,
-                read_started_at = null, read_duration_ms = $4, read_http_status = 200, error = null where id = $1`,
-        [page.id, JSON.stringify(best), nextRotation(attempt), Date.now() - started],
+                read_started_at = null, read_duration_ms = $4, read_http_status = 200, error = null,
+                read_prompt_tokens = $5, read_completion_tokens = $6 where id = $1`,
+        [page.id, JSON.stringify(best), turn, Date.now() - started, polled.promptTokens, polled.completionTokens],
       );
       return;
     }
     await sql(
-      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, deferred_id = null,
-              read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null where id = $1`,
-      [page.id, JSON.stringify(best), Date.now() - started],
+      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
+              read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null,
+              read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
+      [page.id, JSON.stringify(best), Date.now() - started, polled.promptTokens, polled.completionTokens],
     );
   } catch (error) {
-    await markPageError(page, error, started);
+    await handleReadFailure(page, error, started);
   }
 }
 
@@ -544,8 +622,9 @@ function textMissingField(page: PageRead, role: DocRole): boolean {
   return true;
 }
 
-function fillMissing(text: PageRead, vision: PageRead): PageRead {
-  const merged: PageRead = { ...vision };
+export function fillMissing(text: PageRead, vision: PageRead): PageRead {
+  const merged: PageRead = { ...vision, fieldConfidence: { ...vision.fieldConfidence } };
+  const disagreements: string[] = [];
   const keys: (keyof PageRead)[] = [
     "certificateNumber", "awbNumber", "departureDate", "arrivalDate", "departureAirport",
     "destinationAirport", "destinationCountry", "consignee", "consignor", "owner",
@@ -553,6 +632,12 @@ function fillMissing(text: PageRead, vision: PageRead): PageRead {
   ];
   for (const key of keys) {
     const textValue = text[key];
+    const visionValue = vision[key];
+    if (typeof textValue === "string" && textValue.trim() && typeof visionValue === "string" && visionValue.trim() && textValue.trim() !== visionValue.trim()) {
+      disagreements.push(`${String(key)}: text "${textValue}" / image "${visionValue}"`);
+      merged.fieldConfidence[String(key)] = "low";
+      continue;
+    }
     if (typeof textValue === "string" && textValue.trim()) {
       (merged[key] as string | null) = textValue;
       merged.fieldConfidence[String(key)] = text.fieldConfidence[String(key)] ?? "high";
@@ -568,7 +653,32 @@ function fillMissing(text: PageRead, vision: PageRead): PageRead {
   } else if (text.pets.length && !vision.pets.length) {
     merged.pets = text.pets;
   }
-  merged.notes = [text.notes, vision.notes].filter(Boolean).join(" ");
+  merged.notes = [text.notes, vision.notes, disagreements.length ? `Text and image disagree. ${disagreements.join("; ")}` : null].filter(Boolean).join(" ");
+  return merged;
+}
+
+function mergeHalfReads(top: PageRead, bottom: PageRead): PageRead {
+  const merged: PageRead = { ...top, pets: top.pets.length ? top.pets : bottom.pets };
+  const keys: (keyof PageRead)[] = [
+    "certificateNumber", "awbNumber", "departureDate", "arrivalDate", "departureAirport",
+    "destinationAirport", "destinationCountry", "consignee", "consignor", "owner",
+    "permitNumber", "permitValidFrom", "permitValidUntil", "permitPort",
+  ];
+  for (const key of keys) {
+    if (!merged[key] && bottom[key]) (merged[key] as string | null) = bottom[key] as string | null;
+  }
+  if (!merged.pets[0] && bottom.pets[0]) merged.pets = bottom.pets;
+  else if (merged.pets[0] && bottom.pets[0]) {
+    const pet = { ...merged.pets[0] };
+    for (const key of ["name", "microchip", "species", "breed", "sex", "dateOfBirth", "colour"] as const) {
+      if (!pet[key] && bottom.pets[0][key]) pet[key] = bottom.pets[0][key];
+    }
+    pet.rabies = pet.rabies.length ? pet.rabies : bottom.pets[0].rabies;
+    pet.otherVaccines = pet.otherVaccines.length ? pet.otherVaccines : bottom.pets[0].otherVaccines;
+    pet.parasites = pet.parasites.length ? pet.parasites : bottom.pets[0].parasites;
+    merged.pets = [pet, ...merged.pets.slice(1)];
+  }
+  merged.readable = top.readable || bottom.readable;
   return merged;
 }
 
@@ -608,10 +718,12 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     [checkId],
   );
   const extractions: DocExtraction[] = [];
+  const pageRows = await listPages(checkId);
   const uploaded = docs.map((doc) => ({
     role: doc.role,
-    read: Boolean(doc.extraction_json) && doc.read_status === "read",
+    read: Boolean(doc.extraction_json),
     filename: doc.filename,
+    unreadPages: pageRows.filter((page) => page.document_id === doc.id && page.read_status !== "read").map((page) => page.page_number),
   }));
   for (const doc of docs) {
     if (!doc.extraction_json) continue;
