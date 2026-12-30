@@ -22,6 +22,7 @@ type DocumentInfo = {
   read_status: string;
   extraction_json: DocExtraction | null;
   error: string | null;
+  page_count: number | null;
 };
 
 type PageInfo = {
@@ -63,6 +64,8 @@ export function Checker({ checkId }: { checkId?: string }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [stepChosen, setStepChosen] = useState(false);
+  const [listLoaded, setListLoaded] = useState(false);
+  const [canRetryRead, setCanRetryRead] = useState(false);
 
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
@@ -84,9 +87,13 @@ export function Checker({ checkId }: { checkId?: string }) {
   }, [checkId]);
 
   async function refreshList() {
-    const res = await fetch("/api/checks");
-    const data = await res.json();
-    setChecks(data.checks ?? []);
+    try {
+      const res = await fetch("/api/checks");
+      const data = await res.json();
+      setChecks(data.checks ?? []);
+    } finally {
+      setListLoaded(true);
+    }
   }
 
   async function refreshDetail(id: string) {
@@ -124,45 +131,112 @@ export function Checker({ checkId }: { checkId?: string }) {
 
   async function upload(role: DocRole, files: FileList | null, replace = false) {
     if (!checkId || !files?.length) return;
-    setBusy(copy.add);
     setError("");
-    const form = new FormData();
-    form.set("role", role);
-    if (replace) form.set("replace", "1");
-    for (const file of Array.from(files)) form.append("file", file);
-    const res = await fetch(`/api/checks/${checkId}/documents`, { method: "POST", body: form });
-    const data = await res.json().catch(() => ({}));
-    setBusy("");
-    if (!res.ok) {
-      setError(data.error || "Upload failed.");
-      return;
+    const list = Array.from(files);
+    const failures: string[] = [];
+    for (let fileIndex = 0; fileIndex < list.length; fileIndex++) {
+      const file = list[fileIndex];
+      try {
+        await uploadOne(checkId, role, file, replace && fileIndex === 0, (message) => setBusy(message));
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : copy.uploadFailed;
+        failures.push(`${file.name} ${reason}`);
+      }
+      await refreshDetail(checkId);
     }
-    await refreshDetail(checkId);
+    setBusy("");
+    if (failures.length) setError(failures.join(" "));
+  }
+
+  async function uploadOne(
+    id: string,
+    role: DocRole,
+    file: File,
+    replace: boolean,
+    onProgress: (message: string) => void,
+  ) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const sha256 = await sha256Hex(bytes);
+    onProgress(`${copy.uploading} ${file.name}`);
+    const start = await fetch(`/api/checks/${id}/uploads`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        role,
+        filename: file.name || "photo.jpg",
+        mime: file.type || "application/octet-stream",
+        byteSize: bytes.length,
+        sha256,
+        replace,
+      }),
+    });
+    const started = await start.json().catch(() => ({}));
+    if (start.status === 409 || started.duplicate) {
+      throw new Error(copy.alreadySaved);
+    }
+    if (!start.ok) throw new Error(started.error || copy.uploadFailed);
+    const chunkSize = Number(started.chunkSize);
+    const chunkCount = Number(started.chunkCount);
+    for (let index = 0; index < chunkCount; index++) {
+      onProgress(`${copy.uploading} ${file.name}: ${index + 1}/${chunkCount}`);
+      const chunk = bytes.subarray(index * chunkSize, Math.min(bytes.length, (index + 1) * chunkSize));
+      const put = await fetch(`/api/checks/${id}/uploads/${started.sessionId}/chunks/${index}`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: chunk,
+      });
+      const saved = await put.json().catch(() => ({}));
+      if (!put.ok) throw new Error(saved.error || copy.uploadFailed);
+    }
+    const complete = await fetch(`/api/checks/${id}/uploads/${started.sessionId}/complete`, { method: "POST" });
+    const finished = await complete.json().catch(() => ({}));
+    if (complete.status === 409 || finished.duplicate) throw new Error(copy.alreadySaved);
+    if (!complete.ok) throw new Error(finished.error || copy.uploadFailed);
   }
 
   async function readAll(retry = false) {
     if (!checkId) return;
     setError("");
+    setCanRetryRead(false);
     let guard = 0;
-    while (guard < 80) {
-      guard += 1;
-      setBusy(`${copy.reading} ${guard}`);
-      const res = await fetch(`/api/checks/${checkId}/read`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ retry: retry && guard === 1 }),
-      });
-      const data = await res.json();
-      if (!res.ok || data.error) {
-        setBusy("");
-        setError(data.error || copy.noReader);
-        await refreshDetail(checkId);
-        return;
+    try {
+      while (guard < 120) {
+        guard += 1;
+        setBusy(copy.preparing);
+        const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
+        const prep = await prepared.json().catch(() => ({}));
+        if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
+        if (!prep.done) {
+          setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""}`);
+          await refreshDetail(checkId);
+          continue;
+        }
+        break;
       }
+      guard = 0;
+      while (guard < 120) {
+        guard += 1;
+        const res = await fetch(`/api/checks/${checkId}/read`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ retry: retry && guard === 1 }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || data.error) {
+          throw new Error(data.error || copy.readStopped);
+        }
+        const label = data.filename ? `${data.filename} · ${copy.page} ${data.pageNumber ?? ""}` : `${copy.reading} ${guard}`;
+        setBusy(`${copy.reading} ${label}`);
+        await refreshDetail(checkId);
+        if (data.done) break;
+      }
+      setBusy("");
+    } catch (error) {
+      setBusy("");
+      setCanRetryRead(true);
+      setError(error instanceof Error ? error.message : copy.readStopped);
       await refreshDetail(checkId);
-      if (data.done) break;
     }
-    setBusy("");
   }
 
   async function compare() {
@@ -214,7 +288,14 @@ export function Checker({ checkId }: { checkId?: string }) {
       <div className="notice testing">{copy.testingNotice}</div>
       {simulated && !hosted && <div className="notice">{copy.simulated}</div>}
       {!readerReady && <div className="notice">{copy.readerMissing}</div>}
-      {error && <div className="notice">{error}</div>}
+      {error && (
+        <div className="notice">
+          <p>{error}</p>
+          {canRetryRead && checkId && (
+            <button className="primary" type="button" onClick={() => readAll(true)}>{copy.tryAgain}</button>
+          )}
+        </div>
+      )}
       {busy && <div className="notice">{busy}</div>}
 
       {!checkId && (
@@ -239,7 +320,8 @@ export function Checker({ checkId }: { checkId?: string }) {
               </form>
             )}
           </section>
-          {checks.length === 0 && <p className="muted" style={{ marginTop: 16 }}>{copy.empty}</p>}
+          {!listLoaded && <p className="muted" style={{ marginTop: 16 }}>{copy.loading}</p>}
+          {listLoaded && checks.length === 0 && <p className="muted" style={{ marginTop: 16 }}>{copy.empty}</p>}
           {checks.map((check) => (
             <Link className="check-link" href={`/checks/${check.id}`} key={check.id}>
               <div className="spread">
@@ -310,8 +392,8 @@ export function Checker({ checkId }: { checkId?: string }) {
                 />
               ))}
               <div style={{ marginTop: 14 }}>
-                <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending)}>
-                  {pending ? copy.retry : copy.read}
+                <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
+                  {pending || canRetryRead ? copy.retry : copy.read}
                 </button>
               </div>
             </section>
@@ -391,7 +473,7 @@ function UploadSlot(props: {
         const pages = props.pages.filter((page) => page.document_id === doc.id);
         return (
           <div className="spread" key={doc.id} style={{ marginTop: 8 }}>
-            <span className="small">{roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {statusLabel(doc.read_status, props.copy)}</span>
+            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {statusLabel(doc.read_status, props.copy)}</span>
             <button className="ghost" type="button" onClick={() => props.onRemove(doc.id)}>{props.copy.remove}</button>
           </div>
         );
@@ -462,7 +544,15 @@ function correctionPath(finding: Finding): string | null {
 function statusLabel(status: string, copy: ReturnType<typeof t>): string {
   if (status === "read") return copy.statusRead;
   if (status === "error") return copy.statusError;
+  if (status === "preparing") return copy.preparing;
   return copy.statusPending;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
 function ResultView(props: {
@@ -514,7 +604,7 @@ function FindingList({ title, items, lang, copy, onPick }: { title: string; item
     <div style={{ marginTop: 12 }}>
       <h2>{title}</h2>
       {items.map((item) => (
-        <button className="finding finding-btn" type="button" key={item.id} onClick={() => onPick(item)}>
+        <button className="finding finding-btn" type="button" key={item.id} onClick={() => { if (item.certificateValue || item.earlierValue) onPick(item); }}>
           <strong>{fieldLabel(item.field, lang)}{item.petLabel ? ` · ${item.petLabel}` : ""}</strong>
           {(item.certificateValue || item.earlierValue) ? (
             <>
@@ -539,7 +629,7 @@ function FindingList({ title, items, lang, copy, onPick }: { title: string; item
           ) : (
             <div>{lang === "es" ? item.messageEs : item.messageEn}</div>
           )}
-          <div className="muted small">{copy.tapToCorrect}</div>
+          {(item.certificateValue || item.earlierValue) && <div className="muted small">{copy.tapToCorrect}</div>}
         </button>
       ))}
     </div>

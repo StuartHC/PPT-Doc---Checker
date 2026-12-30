@@ -2,10 +2,13 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { renderUpload } from "./pages";
-import { readPageImage } from "./reader";
+import { MAX_FILE_BYTES, UPLOAD_CHUNK_BYTES } from "./limits";
+import { logEvent, safeError } from "./log";
+import { countUploadPages, renderUploadPage } from "./pages";
+import { betterPage, nextRotation, pageNeedsAnotherLook, readPageImage } from "./reader";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
+import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
 
 export interface CheckRow {
   id: string;
@@ -31,6 +34,8 @@ export interface DocumentRow {
   read_status: string;
   extraction_json: DocExtraction | null;
   error: string | null;
+  content_sha256: string | null;
+  page_count: number | null;
 }
 
 export interface PageRow {
@@ -99,7 +104,7 @@ export async function deleteCheck(id: string, stage: string): Promise<boolean> {
 
 export async function listDocuments(checkId: string): Promise<DocumentRow[]> {
   return sql<DocumentRow>(
-    `select id, check_id, role, filename, mime, byte_size, read_status, extraction_json, error
+    `select id, check_id, role, filename, mime, byte_size, read_status, extraction_json, error, content_sha256, page_count
      from documents where check_id = $1 order by created_at`,
     [checkId],
   );
@@ -133,26 +138,196 @@ export async function addDocument(input: {
 }): Promise<DocumentRow> {
   const check = await getCheck(input.checkId, input.stage);
   if (!check) throw new Error("Check not found.");
-  if (input.bytes.length > 40 * 1024 * 1024) throw new Error("That file is larger than 40 MB.");
-  const rendered = await renderUpload(input.bytes, input.mime, input.filename);
+  if (input.bytes.length > MAX_FILE_BYTES) throw new Error("That file is larger than 40 MB.");
+  const hash = sha256Hex(input.bytes);
+  const duplicate = await findDuplicate(input.checkId, input.role, hash);
+  if (duplicate) {
+    const error = new Error("This file is already saved.");
+    (error as Error & { duplicateId?: string }).duplicateId = duplicate.id;
+    throw error;
+  }
+  const pageCount = await countUploadPages(input.bytes, input.mime, input.filename);
   const documentId = randomUUID();
   await sql(
-    `insert into documents (id, check_id, role, filename, mime, byte_size, content, read_status)
-     values ($1, $2, $3, $4, $5, $6, $7, 'pending')`,
-    [documentId, input.checkId, input.role, input.filename, input.mime || "application/octet-stream", input.bytes.length, input.bytes],
+    `insert into documents (id, check_id, role, filename, mime, byte_size, content, read_status, content_sha256, page_count)
+     values ($1, $2, $3, $4, $5, $6, $7, 'preparing', $8, $9)`,
+    [documentId, input.checkId, input.role, input.filename, input.mime || "application/octet-stream", input.bytes.length, input.bytes, hash, pageCount],
   );
-  for (const page of rendered) {
-    await sql(
-      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
-      [randomUUID(), documentId, input.checkId, page.pageNumber, page.jpeg, page.width, page.height, page.textLayer],
-    );
-  }
   await touch(input.checkId, "reading");
   const docs = await listDocuments(input.checkId);
   const created = docs.find((doc) => doc.id === documentId);
   if (!created) throw new Error("Could not save the upload.");
   return created;
+}
+
+export async function findDuplicate(checkId: string, role: DocRole, hash: string): Promise<DocumentRow | null> {
+  const rows = await sql<DocumentRow>(
+    `select id, check_id, role, filename, mime, byte_size, read_status, extraction_json, error, content_sha256, page_count
+     from documents where check_id = $1 and role = $2 and content_sha256 = $3
+     limit 1`,
+    [checkId, role, hash],
+  );
+  return rows[0] ?? null;
+}
+
+export async function startUpload(input: {
+  checkId: string;
+  stage: string;
+  role: DocRole;
+  filename: string;
+  mime: string;
+  byteSize: number;
+  sha256?: string;
+  replace?: boolean;
+}): Promise<{ sessionId: string; chunkSize: number; chunkCount: number; duplicate?: DocumentRow }> {
+  const check = await getCheck(input.checkId, input.stage);
+  if (!check) throw new Error("Check not found.");
+  if (input.byteSize <= 0) throw new Error("That file is empty.");
+  if (input.byteSize > MAX_FILE_BYTES) throw new Error("That file is larger than 40 MB.");
+  if (input.sha256) {
+    const duplicate = await findDuplicate(input.checkId, input.role, input.sha256);
+    if (duplicate && !input.replace) return { sessionId: "", chunkSize: UPLOAD_CHUNK_BYTES, chunkCount: 0, duplicate };
+  }
+  if (input.replace) {
+    const existing = (await listDocuments(input.checkId)).filter((doc) => doc.role === input.role);
+    for (const doc of existing) await deleteDocument(input.checkId, doc.id, input.stage);
+  }
+  const sessionId = randomUUID();
+  const chunks = expectedChunkCount(input.byteSize);
+  await sql(
+    `insert into upload_sessions (id, check_id, role, filename, mime, byte_size, chunk_size, chunk_count, content_sha256, replace_existing, status)
+     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'open')`,
+    [sessionId, input.checkId, input.role, input.filename, input.mime || "application/octet-stream", input.byteSize, UPLOAD_CHUNK_BYTES, chunks, input.sha256 ?? null, Boolean(input.replace)],
+  );
+  return { sessionId, chunkSize: UPLOAD_CHUNK_BYTES, chunkCount: chunks };
+}
+
+export async function saveUploadChunk(input: {
+  checkId: string;
+  stage: string;
+  sessionId: string;
+  index: number;
+  bytes: Buffer;
+}): Promise<void> {
+  const check = await getCheck(input.checkId, input.stage);
+  if (!check) throw new Error("Check not found.");
+  const sessions = await sql<{ id: string; chunk_count: number; chunk_size: number; byte_size: number; status: string }>(
+    `select id, chunk_count, chunk_size, byte_size, status from upload_sessions where id = $1 and check_id = $2`,
+    [input.sessionId, input.checkId],
+  );
+  const session = sessions[0];
+  if (!session || session.status !== "open") throw new Error("That upload is no longer open.");
+  if (input.index < 0 || input.index >= session.chunk_count) throw new Error("That upload part is not valid.");
+  const last = input.index === session.chunk_count - 1;
+  const expected = last ? session.byte_size - session.chunk_size * (session.chunk_count - 1) : session.chunk_size;
+  if (input.bytes.length !== expected) throw new Error("That upload part has the wrong size.");
+  await sql(
+    `insert into upload_chunks (session_id, chunk_index, content)
+     values ($1, $2, $3)
+     on conflict (session_id, chunk_index) do update set content = excluded.content`,
+    [input.sessionId, input.index, input.bytes],
+  );
+}
+
+export async function completeUpload(input: {
+  checkId: string;
+  stage: string;
+  sessionId: string;
+}): Promise<DocumentRow> {
+  const check = await getCheck(input.checkId, input.stage);
+  if (!check) throw new Error("Check not found.");
+  const sessions = await sql<{
+    id: string;
+    role: DocRole;
+    filename: string;
+    mime: string;
+    byte_size: number;
+    chunk_count: number;
+    content_sha256: string | null;
+    status: string;
+  }>(
+    `select id, role, filename, mime, byte_size, chunk_count, content_sha256, status
+     from upload_sessions where id = $1 and check_id = $2`,
+    [input.sessionId, input.checkId],
+  );
+  const session = sessions[0];
+  if (!session) throw new Error("That upload was not found.");
+  const chunks = await sql<{ chunk_index: number; content: Buffer | Uint8Array }>(
+    `select chunk_index, content from upload_chunks where session_id = $1 order by chunk_index`,
+    [input.sessionId],
+  );
+  const assembled = assembleChunks(
+    chunks.map((chunk) => ({
+      index: chunk.chunk_index,
+      bytes: Buffer.isBuffer(chunk.content) ? chunk.content : Buffer.from(chunk.content),
+    })),
+    session.chunk_count,
+    session.byte_size,
+  );
+  const hash = sha256Hex(assembled);
+  if (session.content_sha256 && session.content_sha256 !== hash) throw new Error("The uploaded file did not arrive intact.");
+  const document = await addDocument({
+    checkId: input.checkId,
+    stage: input.stage,
+    role: session.role,
+    filename: session.filename,
+    mime: session.mime,
+    bytes: assembled,
+  });
+  await sql(`update upload_sessions set status = 'complete' where id = $1`, [input.sessionId]);
+  await sql(`delete from upload_chunks where session_id = $1`, [input.sessionId]);
+  return document;
+}
+
+export async function prepareNextPage(checkId: string, stage: string): Promise<{
+  done: boolean;
+  documentId?: string;
+  filename?: string;
+  pageNumber?: number;
+  pageCount?: number;
+}> {
+  const check = await getCheck(checkId, stage);
+  if (!check) throw new Error("Check not found.");
+  const docs = await listDocuments(checkId);
+  for (const doc of docs) {
+    const pages = await sql<{ n: string }>(
+      `select count(*)::text as n from pages where document_id = $1`,
+      [doc.id],
+    );
+    const have = Number(pages[0]?.n ?? 0);
+    const need = doc.page_count ?? 0;
+    if (need > 0 && have >= need) {
+      if (doc.read_status === "preparing") {
+        await sql(`update documents set read_status = 'pending' where id = $1`, [doc.id]);
+      }
+      continue;
+    }
+    const rows = await sql<{ content: Buffer | Uint8Array; mime: string; filename: string }>(
+      `select content, mime, filename from documents where id = $1 and check_id = $2`,
+      [doc.id, checkId],
+    );
+    const stored = rows[0];
+    if (!stored) continue;
+    const bytes = Buffer.isBuffer(stored.content) ? stored.content : Buffer.from(stored.content);
+    const pageNumber = have + 1;
+    const started = Date.now();
+    const rendered = await renderUploadPage(bytes, stored.mime, stored.filename, pageNumber);
+    await sql(
+      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')`,
+      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer],
+    );
+    logEvent("prepare_page", {
+      status: "ok",
+      durationMs: Date.now() - started,
+      pageNumber,
+      role: doc.role,
+    });
+    const prepared = have + 1;
+    if (prepared >= need) await sql(`update documents set read_status = 'pending' where id = $1`, [doc.id]);
+    return { done: false, documentId: doc.id, filename: doc.filename, pageNumber, pageCount: need };
+  }
+  return { done: true };
 }
 
 export async function deleteDocument(checkId: string, documentId: string, stage: string): Promise<void> {
@@ -164,12 +339,35 @@ export async function deleteDocument(checkId: string, documentId: string, stage:
   await touch(checkId, "draft");
 }
 
-export async function readNextPage(checkId: string, stage: string): Promise<{ done: boolean; pageId?: string; error?: string }> {
+export async function readNextPage(checkId: string, stage: string): Promise<{
+  done: boolean;
+  pageId?: string;
+  pageNumber?: number;
+  documentId?: string;
+  filename?: string;
+  role?: DocRole;
+  error?: string;
+}> {
   const check = await getCheck(checkId, stage);
   if (!check) throw new Error("Check not found.");
-  const pending = await sql<PageRow & { role: DocRole; filename: string; image_jpeg: Buffer | Uint8Array }>(
+  // A hosted request that dies leaves the page marked reading. The client only
+  // asks for the next page after the previous request has finished or failed,
+  // so any page still marked reading can be resumed.
+  await sql(
+    `update pages set read_status = 'pending', read_started_at = null
+     where check_id = $1 and read_status = 'reading'`,
+    [checkId],
+  );
+  const pending = await sql<PageRow & {
+    role: DocRole;
+    filename: string;
+    image_jpeg: Buffer | Uint8Array;
+    read_attempt: number;
+    read_rotation: number;
+  }>(
     `select p.id, p.document_id, p.check_id, p.page_number, p.width, p.height, p.read_status,
-            p.extraction_json, p.error, p.text_layer, p.image_jpeg, d.role, d.filename
+            p.extraction_json, p.error, p.text_layer, p.image_jpeg, p.read_attempt, p.read_rotation,
+            d.role, d.filename
      from pages p join documents d on d.id = p.document_id
      where p.check_id = $1 and p.read_status = 'pending'
      order by d.created_at, p.page_number
@@ -178,9 +376,16 @@ export async function readNextPage(checkId: string, stage: string): Promise<{ do
   );
   const page = pending[0];
   if (!page) {
+    const preparing = (await listDocuments(checkId)).some((doc) => (doc.page_count ?? 0) > 0 && doc.read_status === "preparing");
+    if (preparing) return { done: false, error: "Some pages are still being prepared." };
     await finishDocuments(checkId);
     return { done: true };
   }
+  await sql(
+    `update pages set read_status = 'reading', read_started_at = now() where id = $1 and read_status = 'pending'`,
+    [page.id],
+  );
+  const started = Date.now();
   try {
     const siblingText = page.role === "permit" || page.role === "awb"
       ? (await sql<{ text_layer: string | null }>(
@@ -192,35 +397,88 @@ export async function readNextPage(checkId: string, stage: string): Promise<{ do
       ? pageFromText(siblingText, page.page_number, page.id, page.document_id, page.role)
       : null;
     const extraction = await readWithFallback(page, textRead);
+    const previous = page.extraction_json;
+    const best = betterPage(previous, extraction, page.role);
+    const attempt = (page.read_attempt ?? 0) + 1;
+    const keepLooking = pageNeedsAnotherLook(best, page.role) && attempt < 4 && !(textRead && !textMissingField(textRead, page.role));
+    if (keepLooking) {
+      await sql(
+        `update pages set read_status = 'pending', extraction_json = $2::jsonb, read_attempt = $3, read_rotation = $4, read_started_at = null, error = null where id = $1`,
+        [page.id, JSON.stringify(best), attempt, nextRotation(attempt)],
+      );
+      logEvent("page_read", {
+        status: "retry",
+        durationMs: Date.now() - started,
+        pageNumber: page.page_number,
+        role: page.role,
+      });
+      return {
+        done: false,
+        pageId: page.id,
+        pageNumber: page.page_number,
+        documentId: page.document_id,
+        filename: page.filename,
+        role: page.role,
+      };
+    }
     await sql(
-      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null where id = $1`,
-      [page.id, JSON.stringify(extraction)],
+      `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_started_at = null, read_attempt = $3 where id = $1`,
+      [page.id, JSON.stringify(best), attempt],
     );
+    logEvent("page_read", {
+      status: "ok",
+      durationMs: Date.now() - started,
+      pageNumber: page.page_number,
+      role: page.role,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not read this page.";
     await sql(
-      `update pages set read_status = 'error', error = $2 where id = $1`,
+      `update pages set read_status = 'error', error = $2, read_started_at = null where id = $1`,
       [page.id, message.slice(0, 500)],
     );
     await finishDocuments(checkId);
     await touch(checkId, "needs_look");
-    return { done: false, pageId: page.id, error: message };
+    logEvent("page_read", {
+      status: "error",
+      durationMs: Date.now() - started,
+      pageNumber: page.page_number,
+      role: page.role,
+      modelError: safeError(error),
+    });
+    return {
+      done: false,
+      pageId: page.id,
+      pageNumber: page.page_number,
+      documentId: page.document_id,
+      filename: page.filename,
+      role: page.role,
+      error: message,
+    };
   }
   const left = await sql<{ n: string }>(
-    `select count(*)::text as n from pages where check_id = $1 and read_status = 'pending'`,
+    `select count(*)::text as n from pages where check_id = $1 and read_status in ('pending', 'reading')`,
     [checkId],
   );
   if (left[0]?.n === "0") await finishDocuments(checkId);
   else await touch(checkId, "reading");
-  return { done: left[0]?.n === "0", pageId: page.id };
+  return {
+    done: left[0]?.n === "0",
+    pageId: page.id,
+    pageNumber: page.page_number,
+    documentId: page.document_id,
+    filename: page.filename,
+    role: page.role,
+  };
 }
 
 async function readWithFallback(
-  page: PageRow & { role: DocRole; filename: string; image_jpeg: Buffer | Uint8Array },
+  page: PageRow & { role: DocRole; filename: string; image_jpeg: Buffer | Uint8Array; read_rotation?: number },
   textRead: PageRead | null,
 ): Promise<PageRead> {
   if (textRead && !textMissingField(textRead, page.role)) return textRead;
   try {
+    const rotation = page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270 ? page.read_rotation : 0;
     const vision = await readPageImage({
       jpeg: Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg),
       pageNumber: page.page_number,
@@ -228,6 +486,7 @@ async function readWithFallback(
       documentId: page.document_id,
       roleHint: page.role,
       filename: page.filename,
+      rotation,
     });
     return textRead ? fillMissing(textRead, vision) : vision;
   } catch (error) {
@@ -282,12 +541,13 @@ async function finishDocuments(checkId: string) {
       [doc.id],
     );
     const reads = pages.map((page) => page.extraction_json).filter((page): page is PageRead => Boolean(page));
-    const failed = pages.filter((page) => page.read_status !== "read");
+    const failed = pages.filter((page) => page.read_status === "error");
     const extraction = extractionFromPages(doc.id, doc.role, doc.filename, reads);
     if (failed.length) {
       extraction.unreadablePages.push(...failed.map((page) => page.page_number));
     }
-    const pending = pages.some((page) => page.read_status === "pending");
+    const pending = pages.some((page) => page.read_status === "pending" || page.read_status === "reading")
+      || ((doc.page_count ?? 0) > pages.length);
     await sql(
       `update documents set read_status = $2, extraction_json = $3::jsonb, error = $4 where id = $1`,
       [doc.id, pending ? "reading" : failed.length ? "error" : "read", JSON.stringify(extraction), failed[0]?.error ?? null],
@@ -309,6 +569,11 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     [checkId],
   );
   const extractions: DocExtraction[] = [];
+  const uploaded = docs.map((doc) => ({
+    role: doc.role,
+    read: Boolean(doc.extraction_json) && doc.read_status === "read",
+    filename: doc.filename,
+  }));
   for (const doc of docs) {
     if (!doc.extraction_json) continue;
     const pages = await sql<{ extraction_json: PageRead | null }>(
@@ -325,7 +590,7 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
       if (anexo) extractions.push(applyCorrections(anexo, docCorrections));
     }
   }
-  const result = compareShipment({ destination: check.destination, documents: extractions });
+  const result = compareShipment({ destination: check.destination, documents: extractions, uploaded });
   await sql(
     `update checks set result_json = $2::jsonb, outcome = $3, status = 'checked', updated_at = now() where id = $1`,
     [checkId, JSON.stringify(result), result.outcome],

@@ -1,3 +1,5 @@
+import { MODEL_CALL_BUDGET_MS } from "./limits";
+import { logEvent, safeError } from "./log";
 import { rotateJpeg, shrinkForModel } from "./pages";
 import type { Confidence, PageRead } from "./types";
 
@@ -116,6 +118,22 @@ function apiKey(): string {
   return process.env.XAI_API_KEY?.trim() || process.env.GROK_API_KEY?.trim() || "";
 }
 
+export function pageNeedsAnotherLook(page: PageRead, role: string): boolean {
+  return !page.readable || page.orientation === "rotated" || weakCritical(page, role);
+}
+
+export function betterPage(current: PageRead | null, next: PageRead, role: string): PageRead {
+  if (!current) return next;
+  return score(next, role) > score(current, role) ? next : current;
+}
+
+export function nextRotation(attempt: number): 0 | 90 | 180 | 270 {
+  if (attempt <= 0) return 0;
+  if (attempt === 1) return 90;
+  if (attempt === 2) return 270;
+  return 180;
+}
+
 export async function readPageImage(args: {
   jpeg: Buffer;
   pageNumber: number;
@@ -123,23 +141,14 @@ export async function readPageImage(args: {
   documentId: string;
   roleHint: string;
   filename: string;
+  rotation?: 0 | 90 | 180 | 270;
 }): Promise<PageRead> {
   if (!readerConfigured()) {
     throw new Error("The document reader is not configured. A Grok API key is required.");
   }
-  const first = await callModel(args.jpeg, args);
-  const needsRetry = !first.readable || first.orientation === "rotated" || weakCritical(first, args.roleHint);
-  if (!needsRetry) return first;
-
-  const rotations: Array<90 | 180 | 270> = first.orientation === "rotated" ? [90, 270, 180] : [90, 270];
-  let best = first;
-  for (const degrees of rotations) {
-    const rotated = await rotateJpeg(args.jpeg, degrees);
-    const next = await callModel(rotated, args);
-    if (score(next, args.roleHint) > score(best, args.roleHint)) best = next;
-    if (best.readable && best.orientation === "upright" && !weakCritical(best, args.roleHint)) break;
-  }
-  return best;
+  const rotation = args.rotation ?? 0;
+  const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
+  return callModel(jpeg, args);
 }
 
 async function callModel(
@@ -177,18 +186,42 @@ async function callModel(
     },
   };
 
-  const response = await fetch("https://api.grok.com/v1/responses", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey()}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(body),
-  });
-  if (!response.ok) {
-    const detail = await response.text();
-    throw new Error(`Document reader failed (${response.status}): ${detail.slice(0, 300)}`);
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await fetch("https://api.grok.com/v1/responses", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey()}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(MODEL_CALL_BUDGET_MS),
+    });
+  } catch (error) {
+    logEvent("model_call", {
+      status: "timeout_or_network",
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: safeError(error),
+    });
+    throw new Error("The document reader took too long. The pages already read were kept.");
   }
+  if (!response.ok) {
+    await response.text();
+    logEvent("model_call", {
+      status: response.status,
+      durationMs: Date.now() - started,
+      pageNumber: args.pageNumber,
+      modelError: `reader status ${response.status}`,
+    });
+    throw new Error(`Document reader failed (${response.status}).`);
+  }
+  logEvent("model_call", {
+    status: response.status,
+    durationMs: Date.now() - started,
+    pageNumber: args.pageNumber,
+  });
   const payload = await response.json() as {
     output_text?: string;
     output?: { type?: string; content?: { type?: string; text?: string }[] }[];

@@ -3,7 +3,7 @@ import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
 import { getCheck, readNextPage } from "@/lib/store";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 30;
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const blocked = refuseCrossSite(request);
@@ -16,8 +16,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const body = await request.json().catch(() => ({})) as { retry?: boolean };
   if (body.retry) {
     await sql(
-      `update pages set read_status = 'pending', error = null
-       where check_id = $1 and read_status = 'error'`,
+      `update pages set read_status = 'pending', error = null, read_started_at = null
+       where check_id = $1 and read_status in ('error', 'reading')`,
       [id],
     );
   }

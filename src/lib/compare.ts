@@ -31,6 +31,7 @@ import type {
 export interface CompareInput {
   destination: string;
   documents: DocExtraction[];
+  uploaded?: { role: string; read: boolean; filename: string }[];
 }
 
 interface SourcePet {
@@ -55,11 +56,11 @@ export function compareShipment(input: CompareInput): CheckResult {
   const anexo = docs.filter((doc) => doc.role === "anexo_c" || doc.docKind === "anexo_c");
   const history = docs.filter((doc) => doc.historical || doc.role === "other");
 
-  requireDoc(findings, passport, "passport", "pet passport", "pasaporte");
-  requireDoc(findings, cvs, "cvs", "CVS", "CVS");
-  requireDoc(findings, awb, "awb", "air waybill", "conocimiento aéreo");
-  requireDoc(findings, exportCert, "export certificate", "export health certificate", "certificado de exportación");
-  if (uae) requireDoc(findings, permit, "permit", "UAE import permit", "permiso de importación de EAU");
+  requireDoc(findings, passport, "passport", "passport", "pet passport", "pasaporte", input.uploaded);
+  requireDoc(findings, cvs, "cvs", "cvs", "CVS", "CVS", input.uploaded);
+  requireDoc(findings, awb, "awb", "awb", "air waybill", "conocimiento aéreo", input.uploaded);
+  requireDoc(findings, exportCert, "export certificate", "export_certificate", "export health certificate", "certificado de exportación", input.uploaded);
+  if (uae) requireDoc(findings, permit, "permit", "permit", "UAE import permit", "permiso de importación de EAU", input.uploaded);
 
   for (const doc of docs) {
     for (const page of doc.unreadablePages) {
@@ -74,6 +75,11 @@ export function compareShipment(input: CompareInput): CheckResult {
   }
 
   if (exportCert.length === 0) {
+    return finish(findings, []);
+  }
+
+  const unreadRequired = (input.uploaded ?? []).some((doc) => !doc.read && ["passport", "cvs", "awb", "permit", "export_certificate"].includes(doc.role));
+  if (unreadRequired) {
     return finish(findings, []);
   }
 
@@ -1078,13 +1084,22 @@ function currentDocs(docs: DocExtraction[], role: DocRole): DocExtraction[] {
   return docs.filter((doc) => doc.role === role && !doc.historical);
 }
 
-function requireDoc(findings: Finding[], docs: DocExtraction[], field: string, en: string, es: string) {
+function requireDoc(
+  findings: Finding[],
+  docs: DocExtraction[],
+  field: string,
+  role: string,
+  en: string,
+  es: string,
+  uploaded?: { role: string; read: boolean }[],
+) {
   if (docs.length === 0) {
+    const waiting = uploaded?.some((doc) => doc.role === role && !doc.read);
     findings.push(finding({
-      severity: "missing",
+      severity: waiting ? "unreadable" : "missing",
       field,
-      messageEn: `The ${en} is missing.`,
-      messageEs: `Falta el ${es}.`,
+      messageEn: waiting ? `The ${en} has not been read yet.` : `The ${en} is missing.`,
+      messageEs: waiting ? `El ${es} aún no se ha leído.` : `Falta el ${es}.`,
     }));
   }
 }

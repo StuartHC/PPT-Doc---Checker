@@ -33,33 +33,57 @@ export async function renderUpload(bytes: Buffer, mime: string, filename: string
   }];
 }
 
-async function renderPdf(bytes: Buffer): Promise<RenderedPage[]> {
-  const mupdf = await import("mupdf");
-  const doc = mupdf.Document.openDocument(bytes, "application/pdf");
-  const count = doc.countPages();
-  if (count > MAX_PAGES) {
-    throw new Error(`This PDF has ${count} pages. Split it so each upload has at most ${MAX_PAGES} pages.`);
+export async function countUploadPages(bytes: Buffer, mime: string, filename: string): Promise<number> {
+  if (mime === "application/pdf" || filename.toLowerCase().endsWith(".pdf")) {
+    const mupdf = await import("mupdf");
+    const doc = mupdf.Document.openDocument(bytes, "application/pdf");
+    const count = doc.countPages();
+    if (count > MAX_PAGES) {
+      throw new Error(`This PDF has ${count} pages. Split it so each upload has at most ${MAX_PAGES} pages.`);
+    }
+    return count;
   }
+  return 1;
+}
+
+export async function renderUploadPage(bytes: Buffer, mime: string, filename: string, pageNumber: number): Promise<RenderedPage> {
+  if (mime === "application/pdf" || filename.toLowerCase().endsWith(".pdf")) {
+    return renderPdfPage(bytes, pageNumber);
+  }
+  const pages = await renderUpload(bytes, mime, filename);
+  const page = pages[0];
+  if (!page) throw new Error("Could not prepare that photo.");
+  return page;
+}
+
+async function renderPdf(bytes: Buffer): Promise<RenderedPage[]> {
+  const count = await countUploadPages(bytes, "application/pdf", "file.pdf");
   const pages: RenderedPage[] = [];
-  for (let index = 0; index < count; index++) {
-    const page = doc.loadPage(index);
-    const bounds = page.getBounds();
-    const width = Math.max(1, bounds[2] - bounds[0]);
-    const height = Math.max(1, bounds[3] - bounds[1]);
-    const scale = Math.min(2.4, MAX_EDGE / Math.max(width, height));
-    const pixmap = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
-    const png = Buffer.from(pixmap.asPNG());
-    const jpeg = await sharp(png).jpeg({ quality: 85 }).toBuffer();
-    const textLayer = page.toStructuredText("preserve-whitespace").asText().replace(/[ \t]+\n/g, "\n").trim();
-    pages.push({
-      pageNumber: index + 1,
-      jpeg,
-      width: pixmap.getWidth(),
-      height: pixmap.getHeight(),
-      textLayer,
-    });
+  for (let pageNumber = 1; pageNumber <= count; pageNumber++) {
+    pages.push(await renderPdfPage(bytes, pageNumber));
   }
   return pages;
+}
+
+async function renderPdfPage(bytes: Buffer, pageNumber: number): Promise<RenderedPage> {
+  const mupdf = await import("mupdf");
+  const doc = mupdf.Document.openDocument(bytes, "application/pdf");
+  const page = doc.loadPage(pageNumber - 1);
+  const bounds = page.getBounds();
+  const width = Math.max(1, bounds[2] - bounds[0]);
+  const height = Math.max(1, bounds[3] - bounds[1]);
+  const scale = Math.min(2.4, MAX_EDGE / Math.max(width, height));
+  const pixmap = page.toPixmap(mupdf.Matrix.scale(scale, scale), mupdf.ColorSpace.DeviceRGB, false, true);
+  const png = Buffer.from(pixmap.asPNG());
+  const jpeg = await sharp(png).jpeg({ quality: 85 }).toBuffer();
+  const textLayer = page.toStructuredText("preserve-whitespace").asText().replace(/[ \t]+\n/g, "\n").trim();
+  return {
+    pageNumber,
+    jpeg,
+    width: pixmap.getWidth(),
+    height: pixmap.getHeight(),
+    textLayer,
+  };
 }
 
 export async function rotateJpeg(jpeg: Buffer, degrees: 90 | 180 | 270): Promise<Buffer> {

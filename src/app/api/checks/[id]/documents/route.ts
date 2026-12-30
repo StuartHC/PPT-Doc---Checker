@@ -1,14 +1,19 @@
 import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
+import { HOST_BODY_LIMIT_BYTES } from "@/lib/limits";
 import { addDocument, isRole } from "@/lib/store";
 
 export const runtime = "nodejs";
-export const maxDuration = 60;
+export const maxDuration = 30;
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const blocked = refuseCrossSite(request);
   if (blocked) return blocked;
   const identity = await requireViewer(request);
   if (identity instanceof Response) return identity;
+  const length = Number(request.headers.get("content-length") ?? 0);
+  if (length >= HOST_BODY_LIMIT_BYTES) {
+    return json({ error: "That file is too large to send in one piece. The app will upload it in smaller parts." }, 413);
+  }
   const { id } = await context.params;
   const form = await request.formData();
   const role = String(form.get("role") ?? "");
@@ -39,7 +44,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not read that file.";
-    return json({ error: message }, 400);
+    return json({ error: message, saved }, message === "This file is already saved." ? 409 : 400);
   }
   return json({ documents: saved }, 201);
 }
