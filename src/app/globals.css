@@ -258,6 +258,10 @@ details.review-box summary {
   margin-top: 12px;
   font-weight: 700;
 }
+.notice.testing {
+  background: #ffffff;
+  border: 1.5px solid var(--blue);
+}
 
 .steps { display: flex; gap: 8px; margin-top: 14px; }
 .steps button {
