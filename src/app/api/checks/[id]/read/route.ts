@@ -17,8 +17,18 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   if (body.reread) {
     await sql(
       `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null, deferred_id_b = null,
-              split_top_json = null, read_fallback = null, extraction_json = null
+              split_top_json = null, read_fallback = null, extraction_json = null, verify_json = null, verify_id = null,
+              read_attempt = 0, read_duration_ms = null, read_http_status = null, read_error_type = null,
+              read_model = null, read_effort = null, read_prompt_tokens = null, read_completion_tokens = null
        where check_id = $1`,
+      [id],
+    );
+    await sql(
+      `update documents set read_status = 'pending', extraction_json = null, error = null where check_id = $1`,
+      [id],
+    );
+    await sql(
+      `update checks set result_json = null, outcome = null, status = 'reading', cross_verify_json = null, updated_at = now() where id = $1`,
       [id],
     );
   }

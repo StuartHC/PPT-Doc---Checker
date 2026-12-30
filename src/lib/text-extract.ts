@@ -1,3 +1,4 @@
+import { yearFromExecution } from "./normalize";
 import type { Confidence, PageRead } from "./types";
 
 export function pageFromText(text: string, pageNumber: number, pageId: string, documentId: string, roleHint: string): PageRead | null {
@@ -28,10 +29,12 @@ function readAwb(text: string, pageNumber: number, pageId: string, documentId: s
   const flight = text.match(/\b[A-Z0-9]{2}\s*\d{1,4}\s*\((\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)\)/i)?.[1]
     ?? text.match(/Requested Flight\/Date[\s\S]{0,40}?(\d{1,2}\/\d{1,2}(?:\/\d{2,4})?)/i)?.[1]
     ?? null;
-  const year = text.match(/\b(\d{1,2}-[A-Z]{3}-\d{4})\b/)?.[1]
+  const executed = text.match(/Executed on(?:\s*\(date\))?[^\d]{0,20}(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2,4}|\d{1,2}-[A-Z]{3}-\d{4})/i)?.[1]
+    ?? text.match(/\b(\d{1,2}-[A-Z]{3}-\d{4})\b/)?.[1]
     ?? text.match(/\b(\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{4})\b/)?.[1]
     ?? null;
-  const departureDate = flight && year ? withYear(flight, year) : flight;
+  const worked = flight ? yearFromExecution(flight, executed) : null;
+  const departureDate = worked?.value ?? flight;
   const consignee = cleanConsignee(
     sliceBetween(text, "Consignee's Name and Address", "Issuing Carrier")
       ?? sliceBetween(text, "Consignee", "Airport of Departure"),
@@ -43,6 +46,8 @@ function readAwb(text: string, pageNumber: number, pageId: string, documentId: s
     docKind: "awb",
     awbNumber: awb,
     departureDate,
+    executionDate: executed,
+    departureDateWorkedOut: Boolean(worked?.workedOut),
     departureAirport: dep,
     destinationAirport: dest,
     destinationCountry: dest && /dubai|dxb|auh|abu dhabi|united arab/i.test(dest) ? "United Arab Emirates" : null,
@@ -117,12 +122,6 @@ function airportAfter(text: string, label: string): string | null {
   if (named.length) return named[0];
   const code = rest.match(/\b(DXB|AUH|MAD|BCN|AGP|DOH)\b/);
   return code ? code[1] : null;
-}
-
-function withYear(flight: string, executed: string): string {
-  if (/\d{4}/.test(flight)) return flight;
-  const year = executed.match(/(\d{4})$/)?.[1];
-  return year ? `${flight}/${year}` : flight;
 }
 
 function cleanConsignee(value: string | null): string | null {

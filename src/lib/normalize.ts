@@ -44,6 +44,47 @@ export function fold(value: string): string {
     .trim();
 }
 
+export function parseDayMonth(value: string | null | undefined): { day: number; month: number } | null {
+  if (!value) return null;
+  const text = value.trim();
+  const dmy = text.match(/^(\d{1,2})[\/.\-](\d{1,2})$/);
+  if (dmy) {
+    const day = Number(dmy[1]);
+    const month = Number(dmy[2]);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) return { day, month };
+  }
+  const named = text.match(/^(\d{1,2})[\/.\-\s]*([A-Za-z]{3,12})$/);
+  if (named) {
+    const month = MONTHS[named[2].toLowerCase()];
+    const day = Number(named[1]);
+    if (month && day >= 1 && day <= 31) return { day, month };
+  }
+  return null;
+}
+
+export function yearFromExecution(
+  flight: string | null | undefined,
+  execution: string | null | undefined,
+): { value: string; workedOut: boolean } | null {
+  if (!flight?.trim()) return null;
+  const already = parseDate(flight);
+  if (already) return { value: flight.trim(), workedOut: false };
+  const parts = parseDayMonth(flight);
+  const executed = parseDate(execution);
+  if (!parts || !executed) return null;
+  const execYear = Number(executed.slice(0, 4));
+  const execMonth = Number(executed.slice(5, 7));
+  let year = execYear;
+  if (parts.month < execMonth && execMonth - parts.month >= 6) year += 1;
+  if (parts.month === 1 && execMonth === 12) year = execYear + 1;
+  const iso = validYmd(year, parts.month, parts.day);
+  if (!iso) return null;
+  return {
+    value: `${String(parts.day).padStart(2, "0")}/${String(parts.month).padStart(2, "0")}/${year}`,
+    workedOut: true,
+  };
+}
+
 export function parseDate(value: string | null | undefined): string | null {
   if (!value) return null;
   const text = value.trim();
@@ -144,10 +185,35 @@ export function countryCode(value: string | null | undefined): string | null {
   return text || null;
 }
 
+const ADDRESS_WORDS = new Set([
+  "street", "st", "road", "rd", "avenue", "ave", "calle", "avenida", "plaza", "piso",
+  "box", "pobox", "po", "dubai", "madrid", "spain", "espana", "uae", "emirates",
+  "united", "arab", "apartment", "apt", "floor", "building", "urb", "urbanizacion",
+]);
+
+export function ownerNameOnly(value: string): string {
+  const first = value.split(/\n|,|;|\|/)[0] ?? value;
+  const withoutCare = first
+    .replace(/\bc\/o\b.*$/i, "")
+    .replace(/\bcare of\b.*$/i, "")
+    .replace(/\batti?n:?\b.*$/i, "");
+  return withoutCare.replace(/\s+/g, " ").trim();
+}
+
 export function nameTokens(value: string): string[] {
-  return fold(value)
+  return fold(ownerNameOnly(value))
     .split(" ")
-    .filter((token) => token.length > 1 && !["c", "o", "co", "llc", "sl", "the", "and", "y"].includes(token));
+    .filter((token) => token.length > 1 && !["c", "o", "co", "llc", "sl", "the", "and", "y"].includes(token) && !ADDRESS_WORDS.has(token) && !/^\d+$/.test(token));
+}
+
+export function namesClearlyDiffer(a: string, b: string): boolean {
+  const left = nameTokens(a);
+  const right = nameTokens(b);
+  if (!left.length || !right.length) return fold(ownerNameOnly(a)) !== fold(ownerNameOnly(b));
+  if (left.join(" ") === right.join(" ")) return false;
+  const rightSet = new Set(right);
+  const shared = left.filter((token) => rightSet.has(token) && token.length >= 3);
+  return shared.length === 0;
 }
 
 export function levenshtein(a: string, b: string): number {

@@ -104,6 +104,39 @@ export async function rotateJpeg(jpeg: Buffer, degrees: 90 | 180 | 270): Promise
   return sharp(jpeg).rotate(degrees).jpeg({ quality: 85 }).toBuffer();
 }
 
+export async function cropEnlarge(
+  jpeg: Buffer,
+  box?: { x: number; y: number; w: number; h: number } | null,
+): Promise<Buffer> {
+  const image = sharp(jpeg);
+  const meta = await image.metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  if (!width || !height) return jpeg;
+  const pad = 0.04;
+  const x = Math.max(0, Math.min(1, (box?.x ?? 0) - pad));
+  const y = Math.max(0, Math.min(1, (box?.y ?? 0) - pad));
+  const w = Math.max(0.12, Math.min(1 - x, (box?.w ?? 1) + pad * 2));
+  const h = Math.max(0.08, Math.min(1 - y, (box?.h ?? 1) + pad * 2));
+  const left = Math.round(x * width);
+  const top = Math.round(y * height);
+  const cropWidth = Math.max(1, Math.min(width - left, Math.round(w * width)));
+  const cropHeight = Math.max(1, Math.min(height - top, Math.round(h * height)));
+  return sharp(jpeg)
+    .extract({ left, top, width: cropWidth, height: cropHeight })
+    .resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false })
+    .jpeg({ quality: 88 })
+    .toBuffer();
+}
+
+export function defaultCriticalBoxes(): { field: string; x: number; y: number; w: number; h: number }[] {
+  return [
+    { field: "identity", x: 0, y: 0, w: 1, h: 0.42 },
+    { field: "rabies", x: 0, y: 0.28, w: 1, h: 0.44 },
+    { field: "parasites", x: 0, y: 0.58, w: 1, h: 0.42 },
+  ];
+}
+
 export async function shrinkForModel(jpeg: Buffer): Promise<Buffer> {
   if (jpeg.length <= 3_500_000) return jpeg;
   return sharp(jpeg)

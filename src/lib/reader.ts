@@ -7,12 +7,15 @@ const SYSTEM = `You read one page of a pet travel document. Transcribe only what
 Rules:
 - Copy characters exactly. Do not correct spelling, do not add a missing digit, do not guess a value from what a correct document usually says.
 - If a character is unclear, keep what you can see and set confidence to low. If you cannot read a field, use null and confidence unreadable.
+- Compare each handwritten digit with the same writer's other digits on this page. A 2 can look like a 1 or a 7. Do not assume the year from context.
+- List every character you find ambiguous, with the field name.
 - The page may be photographed sideways or upside down. Read the text in the orientation it was written.
 - A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Put the most recent rabies row first.
 - Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.
+- For critical fields, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1.
 Return JSON only.`;
 
 const SCHEMA = {
@@ -22,7 +25,7 @@ const SCHEMA = {
     "readable", "orientation", "rotateNeeded", "docKind", "historical", "certificateNumber", "awbNumber",
     "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
     "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
-    "permitPort", "pets", "notes", "fieldConfidence",
+    "permitPort", "issueDate", "executionDate", "pets", "notes", "fieldConfidence", "ambiguous", "regions",
   ],
   properties: {
     readable: { type: "boolean" },
@@ -44,7 +47,28 @@ const SCHEMA = {
     permitValidFrom: { type: ["string", "null"] },
     permitValidUntil: { type: ["string", "null"] },
     permitPort: { type: ["string", "null"] },
+    issueDate: { type: ["string", "null"] },
+    executionDate: { type: ["string", "null"] },
     notes: { type: ["string", "null"] },
+    ambiguous: {
+      type: "object",
+      additionalProperties: { type: "array", items: { type: "string" } },
+    },
+    regions: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["field", "x", "y", "w", "h"],
+        properties: {
+          field: { type: "string" },
+          x: { type: "number" },
+          y: { type: "number" },
+          w: { type: "number" },
+          h: { type: "number" },
+        },
+      },
+    },
     fieldConfidence: {
       type: "object",
       additionalProperties: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
@@ -326,6 +350,117 @@ export async function pollDeferredRead(
   };
 }
 
+const CROP_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["fields"],
+  properties: {
+    fields: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "value", "confidence", "ambiguous"],
+        properties: {
+          name: { type: "string" },
+          value: { type: ["string", "null"] },
+          confidence: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+          ambiguous: { type: "array", items: { type: "string" } },
+        },
+      },
+    },
+  },
+};
+
+export interface CropFieldRead {
+  name: string;
+  value: string | null;
+  confidence: Confidence;
+  ambiguous: string[];
+}
+
+export async function startDeferredCropRead(args: {
+  images: { jpeg: Buffer; label: string }[];
+  pageNumber: number;
+  effort?: string;
+}): Promise<{ requestId: string; httpStatus: number }> {
+  if (!readerConfigured() && !process.env.GROK_API_BASE) {
+    throw Object.assign(new Error("The document reader is not configured. A Grok API key is required."), { errorType: "not_configured" });
+  }
+  const content: ({ type: "image_url"; image_url: { url: string; detail: "high" } } | { type: "text"; text: string })[] = [];
+  for (const image of args.images) {
+    const shrunk = await shrinkForModel(image.jpeg);
+    content.push({ type: "image_url", image_url: { url: `data:image/jpeg;base64,${shrunk.toString("base64")}`, detail: "high" } });
+    content.push({ type: "text", text: image.label });
+  }
+  content.push({
+    type: "text",
+    text: [
+      "Read these enlarged crops independently.",
+      "Copy only what is visible in the crop.",
+      "Do not use any expected value. None is given.",
+      "Compare handwritten digits with other digits by the same writer in the crop.",
+      "List ambiguous characters.",
+      "Return JSON only.",
+    ].join(" "),
+  });
+  const body = {
+    model: readerModel(),
+    deferred: true,
+    reasoning_effort: args.effort || "medium",
+    messages: [
+      { role: "system", content: "You transcribe pet-travel document crops. Copy characters exactly. Never guess a missing digit. Never correct a value to match another paper." },
+      { role: "user", content },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "crop_read", schema: CROP_SCHEMA, strict: true },
+    },
+  };
+  const response = await fetch(`${apiBase()}/chat/completions`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey() || "stand-in"}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(DEFERRED_START_BUDGET_MS),
+  });
+  if (!response.ok) {
+    await response.text();
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as { request_id?: string };
+  if (!payload.request_id) {
+    throw Object.assign(new Error("The document reader did not return a job id."), { errorType: "missing_job", httpStatus: response.status });
+  }
+  return { requestId: payload.request_id, httpStatus: response.status };
+}
+
+export async function pollDeferredCropRead(requestId: string): Promise<{ ready: false; httpStatus: number } | { ready: true; httpStatus: number; fields: CropFieldRead[] }> {
+  const response = await fetch(`${apiBase()}/chat/deferred-completion/${encodeURIComponent(requestId)}`, {
+    headers: { Authorization: `Bearer ${apiKey() || "stand-in"}` },
+    signal: AbortSignal.timeout(DEFERRED_POLL_BUDGET_MS),
+  });
+  if (response.status === 202) return { ready: false, httpStatus: 202 };
+  if (!response.ok) {
+    await response.text();
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as { choices?: { message?: { content?: string | null } }[] };
+  const parsed = parseJson(payload.choices?.[0]?.message?.content ?? "");
+  const fields = Array.isArray(parsed.fields) ? parsed.fields.map((item) => {
+    const row = item && typeof item === "object" ? item as Record<string, unknown> : {};
+    return {
+      name: typeof row.name === "string" ? row.name : "",
+      value: str(row.value),
+      confidence: conf(row.confidence),
+      ambiguous: Array.isArray(row.ambiguous) ? row.ambiguous.filter((part): part is string => typeof part === "string") : [],
+    };
+  }) : [];
+  return { ready: true, httpStatus: 200, fields };
+}
+
 export async function readPageImage(args: {
   jpeg: Buffer;
   pageNumber: number;
@@ -383,9 +518,23 @@ function normalizePage(
     permitValidFrom: str(raw.permitValidFrom),
     permitValidUntil: str(raw.permitValidUntil),
     permitPort: str(raw.permitPort),
+    issueDate: str(raw.issueDate),
+    executionDate: str(raw.executionDate),
     pets,
     notes: str(raw.notes),
     fieldConfidence: confidence,
+    ambiguous: raw.ambiguous && typeof raw.ambiguous === "object" ? raw.ambiguous as Record<string, string[]> : {},
+    regions: Array.isArray(raw.regions) ? raw.regions.flatMap((item) => {
+      const row = item && typeof item === "object" ? item as Record<string, unknown> : {};
+      if (typeof row.field !== "string") return [];
+      return [{
+        field: row.field,
+        x: Number(row.x) || 0,
+        y: Number(row.y) || 0,
+        w: Number(row.w) || 1,
+        h: Number(row.h) || 1,
+      }];
+    }) : [],
   };
 }
 

@@ -250,6 +250,15 @@ details.review-box summary {
   background: #f3f7fb;
 }
 
+.closeups {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+@media (min-width: 800px) {
+  .closeups { grid-template-columns: 1fr 1fr; }
+}
+
 .notice {
   background: var(--blue-soft);
   color: var(--blue);
