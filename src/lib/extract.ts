@@ -1,4 +1,5 @@
 import { confident, normalizeChip, parseDate, yearFromExecution } from "./normalize";
+import { acceptChip, acceptDate } from "./validate";
 import type {
   Confidence,
   DocExtraction,
@@ -109,21 +110,7 @@ function mergePets(pages: PageRead[], documentId: string, role: DocRole, filenam
       mappedPets.push(mapped);
     }
   }
-  if (role === "passport" || role === "cvs" || role === "export_certificate") {
-    return mergeAnimalPages(mappedPets);
-  }
-  const pets: PetFields[] = [];
-  for (const mapped of mappedPets) {
-    const chip = normalizeChip(mapped.microchip.value) ?? "";
-    const existing = chip
-      ? pets.find((item) => normalizeChip(item.microchip.value) === chip)
-      : pets.length === 1
-        ? pets[0]
-        : undefined;
-    if (!existing) pets.push(mapped);
-    else absorbPet(existing, mapped);
-  }
-  return pets;
+  return mergeAnimalPages(mappedPets);
 }
 
 export function mergeAnimalPages(pets: PetFields[]): PetFields[] {
@@ -162,11 +149,11 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
     });
   return {
     name: stamp(pet.name, "name"),
-    microchip: stamp(pet.microchip, "microchip"),
+    microchip: stampChip(pet.microchip, page, documentId, role, filename),
     species: stamp(pet.species, "species"),
     breed: stamp(pet.breed, "breed"),
     sex: stamp(pet.sex, "sex"),
-    dateOfBirth: stamp(pet.dateOfBirth, "dateOfBirth"),
+    dateOfBirth: stampDate(pet.dateOfBirth, "dateOfBirth", page, documentId, role, filename),
     colour: stamp(pet.colour, "colour"),
     rabies: pet.rabies.map((row) => mapVaccine(row, page, documentId, role, filename)),
     otherVaccines: pet.otherVaccines.map((row) => mapVaccine(row, page, documentId, role, filename)),
@@ -174,39 +161,72 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
   };
 }
 
+function stampChip(value: string | null, page: PageRead, documentId: string, role: DocRole, filename: string): Seen {
+  const accepted = acceptChip(value);
+  return seen(accepted.unread ? null : accepted.value, accepted.unread ? "unreadable" : accepted.flagged ? "low" : (page.fieldConfidence.microchip ?? "high"), {
+    page: page.pageNumber,
+    pageId: page.pageId,
+    documentId,
+    documentRole: role,
+    filename,
+    raw: value,
+  });
+}
+
+function stampDate(value: string | null, key: string, page: PageRead, documentId: string, role: DocRole, filename: string): Seen {
+  const accepted = acceptDate(value);
+  const marked = page.fieldConfidence[key];
+  return seen(accepted.unread ? null : accepted.value, accepted.unread ? "unreadable" : (marked ?? "high"), {
+    page: page.pageNumber,
+    pageId: page.pageId,
+    documentId,
+    documentRole: role,
+    filename,
+    raw: value,
+  });
+}
+
 function mapVaccine(row: PageVaccine, page: PageRead, documentId: string, role: DocRole, filename: string): VaccineRow {
-  const stamp = (value: string | null): Seen =>
-    seen(value, value ? row.confidence : "unreadable", {
+  const stamp = (value: string | null, cell: "dateGiven" | "validUntil" | "vaccineName" | "manufacturer" | "batch", date = false): Seen => {
+    const accepted = date ? acceptDate(value) : { value, unread: !value };
+    const confidence = accepted.unread ? "unreadable" : (row.cells?.[cell] ?? row.confidence);
+    return seen(accepted.unread && date ? null : value, value || date ? confidence : "unreadable", {
       page: page.pageNumber,
       pageId: page.pageId,
       documentId,
       documentRole: role,
       filename,
+      raw: value,
+      reads: row.readings?.[cell],
     });
+  };
   return {
     disease: row.disease,
-    dateGiven: stamp(row.dateGiven),
-    validUntil: stamp(row.validUntil),
-    vaccineName: stamp(row.vaccineName),
-    manufacturer: stamp(row.manufacturer),
-    batch: stamp(row.batch),
+    table: row.table ?? "rabies",
+    row: row.row,
+    dateGiven: stamp(row.dateGiven, "dateGiven", true),
+    validUntil: stamp(row.validUntil, "validUntil", true),
+    vaccineName: stamp(row.vaccineName, "vaccineName"),
+    manufacturer: stamp(row.manufacturer, "manufacturer"),
+    batch: stamp(row.batch, "batch"),
   };
 }
 
 function mapParasite(row: PageParasite, page: PageRead, documentId: string, role: DocRole, filename: string): ParasiteRow {
-  const stamp = (value: string | null): Seen =>
-    seen(value, value ? row.confidence : "unreadable", {
-      page: page.pageNumber,
-      pageId: page.pageId,
-      documentId,
-      documentRole: role,
-      filename,
-    });
   return {
     kind: row.kind,
-    date: stamp(row.date),
-    product: stamp(row.product),
-    manufacturer: stamp(row.manufacturer),
+    date: (() => {
+      const accepted = acceptDate(row.date);
+      return seen(accepted.unread ? null : accepted.value, accepted.unread ? "unreadable" : (row.cells?.date ?? row.confidence), {
+        page: page.pageNumber, pageId: page.pageId, documentId, documentRole: role, filename, raw: row.date,
+      });
+    })(),
+    product: seen(row.product, row.product ? (row.cells?.product ?? row.confidence) : "unreadable", {
+      page: page.pageNumber, pageId: page.pageId, documentId, documentRole: role, filename,
+    }),
+    manufacturer: seen(row.manufacturer, row.manufacturer ? (row.cells?.manufacturer ?? row.confidence) : "unreadable", {
+      page: page.pageNumber, pageId: page.pageId, documentId, documentRole: role, filename,
+    }),
   };
 }
 
@@ -217,7 +237,6 @@ function absorbPet(target: PetFields, extra: PetFields) {
   target.rabies.push(...extra.rabies);
   target.otherVaccines.push(...extra.otherVaccines);
   target.parasites.push(...extra.parasites);
-  target.rabies.sort((a, b) => (parseDate(b.dateGiven.value) ?? "").localeCompare(parseDate(a.dateGiven.value) ?? ""));
 }
 
 function better(a: Seen, b: Seen): Seen {

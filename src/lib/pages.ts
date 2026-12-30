@@ -104,6 +104,32 @@ export async function rotateJpeg(jpeg: Buffer, degrees: 90 | 180 | 270): Promise
   return sharp(jpeg).rotate(degrees).jpeg({ quality: 85 }).toBuffer();
 }
 
+export async function reduceForOrient(jpeg: Buffer): Promise<Buffer> {
+  return sharp(jpeg)
+    .resize({ width: 900, height: 900, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 60 })
+    .toBuffer();
+}
+
+export async function splitSpread(jpeg: Buffer): Promise<{ left: Buffer; right: Buffer }> {
+  const meta = await sharp(jpeg).metadata();
+  const width = meta.width ?? 0;
+  const height = meta.height ?? 0;
+  const overlap = Math.round(width * 0.06);
+  const mid = Math.round(width / 2);
+  const leftWidth = Math.min(width, mid + overlap);
+  const rightLeft = Math.max(0, mid - overlap);
+  const left = await sharp(jpeg).extract({ left: 0, top: 0, width: leftWidth, height }).jpeg({ quality: 85 }).toBuffer();
+  const right = await sharp(jpeg).extract({ left: rightLeft, top: 0, width: width - rightLeft, height }).jpeg({ quality: 85 }).toBuffer();
+  return { left, right };
+}
+
+export async function halfPage(jpeg: Buffer, side: "left" | "right" | "full" = "full"): Promise<Buffer> {
+  if (side === "full") return cropEnlarge(jpeg, { x: 0, y: 0, w: 1, h: 1 });
+  const split = await splitSpread(jpeg);
+  return cropEnlarge(side === "left" ? split.left : split.right, { x: 0, y: 0, w: 1, h: 1 });
+}
+
 export async function cropEnlarge(
   jpeg: Buffer,
   box?: { x: number; y: number; w: number; h: number } | null,

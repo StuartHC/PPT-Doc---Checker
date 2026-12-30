@@ -10,6 +10,15 @@ export const DEFERRED_START_BUDGET_MS = 15_000;
 export const DEFERRED_POLL_BUDGET_MS = 10_000;
 export const READ_PARALLEL = 3;
 
+/** Hard caps. A page may use more than 4 calls only when it is a two-page spread read as halves. */
+export const PAGE_READER_CALL_LIMIT = 4;
+export const SPREAD_READER_CALL_LIMIT = 7;
+export const CHECK_READER_CALL_LIMIT = 168;
+
+export function pageCallLimit(spread: boolean): number {
+  return spread ? SPREAD_READER_CALL_LIMIT : PAGE_READER_CALL_LIMIT;
+}
+
 export function chunkCount(byteSize: number, chunkBytes = UPLOAD_CHUNK_BYTES): number {
   if (byteSize <= 0) return 0;
   return Math.ceil(byteSize / chunkBytes);

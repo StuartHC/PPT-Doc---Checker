@@ -168,7 +168,17 @@ function comparePet(args: {
   compareDateAgainst(findings, label, "date of birth", "fecha de nacimiento", exportPet.dateOfBirth, passportPet?.dateOfBirth, "passport", true);
   compareDateAgainst(findings, label, "date of birth", "fecha de nacimiento", exportPet.dateOfBirth, cvsPet?.dateOfBirth, "CVS", false);
 
-  const exportRabies = latestRabies([exportPet]);
+  const exportCurrent = currentRabies([exportPet]);
+  if (exportCurrent.unread) {
+    findings.push(finding({
+      severity: "unreadable",
+      field: "rabies",
+      petLabel: label,
+      messageEn: `${label}: The latest rabies entry could not be read.`,
+      messageEs: `${label}: no se pudo leer la última anotación de rabia.`,
+    }));
+  }
+  const exportRabies = exportCurrent.unread ? null : exportCurrent.row;
   if (passportDoc) compareRabiesAgainst(findings, label, exportRabies, passportPet, "passport", departureDate, true);
   if (cvsDoc) compareRabiesAgainst(findings, label, exportRabies, cvsPet, "CVS", departureDate, true);
   compareRabiesPapers(findings, label, passportPet, cvsPet);
@@ -464,7 +474,11 @@ function compareChipAgainst(
     pageId: exportChip.pageId,
     earlierPageId: earlier.pageId,
     documentId: exportDoc.documentId,
+    earlierDocumentId: earlier.documentId,
     fieldPath: "pets.0.microchip",
+    earlierFieldPath: "pets.0.microchip",
+    leftLabel: "export certificate",
+    rightLabel: source,
   }));
 }
 
@@ -488,6 +502,8 @@ function compareSeenPair(
     certificateValue: left.value,
     earlierValue: right.value,
     earlierSource: `${leftSource} and ${rightSource}`,
+    leftLabel: leftSource,
+    rightLabel: rightSource,
     messageEn: severity === "check"
       ? `${label}: Check this by eye. The ${field} on the ${leftSource} and the ${rightSource} do not agree.`
       : `${label}: the ${field} on the ${leftSource} does not match the ${rightSource}.`,
@@ -496,6 +512,8 @@ function compareSeenPair(
       : `${label}: ${field} no coincide entre ${leftSource} y ${rightSource}.`,
     pageId: left.pageId,
     earlierPageId: right.pageId,
+    documentId: left.documentId,
+    earlierDocumentId: right.documentId,
   }));
 }
 
@@ -684,8 +702,23 @@ function compareRabiesAgainst(
   required: boolean,
 ) {
   if (!earlierPet && !required) return;
-  const earlier = earlierPet ? latestRabies([earlierPet]) : null;
-  compareRabies(findings, label, exportRabies, earlier, departureDate, source);
+  if (earlierPet) {
+    const current = currentRabies([earlierPet]);
+    if (current.unread) {
+      findings.push(finding({
+        severity: "unreadable",
+        field: "rabies",
+        petLabel: label,
+        earlierSource: source,
+        messageEn: `${label}: The latest rabies entry could not be read on the ${source}.`,
+        messageEs: `${label}: no se pudo leer la última anotación de rabia en ${source}.`,
+      }));
+      return;
+    }
+    compareRabies(findings, label, exportRabies, current.row, departureDate, source);
+    return;
+  }
+  compareRabies(findings, label, exportRabies, null, departureDate, source);
 }
 
 function compareRabiesPapers(findings: Finding[], label: string, passportPet: PetFields | null, cvsPet: PetFields | null) {
@@ -721,16 +754,12 @@ function compareRabies(
   }
   if (!earlier) {
     findings.push(finding({
-      severity: source === "passport" ? "problem" : "unreadable",
+      severity: "unreadable",
       field: "rabies",
       petLabel: label,
       earlierSource: source,
-      messageEn: source === "passport"
-        ? `${label}: the passport has no current rabies entry.`
-        : `${label}: current rabies vaccination could not be read on the ${source}.`,
-      messageEs: source === "passport"
-        ? `${label}: el pasaporte no tiene una anotación actual de rabia.`
-        : `${label}: no se pudo leer la vacuna actual de la rabia en ${source}.`,
+      messageEn: `${label}: The latest rabies entry could not be read on the ${source}.`,
+      messageEs: `${label}: no se pudo leer la última anotación de rabia en ${source}.`,
     }));
     return;
   }
@@ -1102,7 +1131,12 @@ function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earl
         : `${label}: el lote de rabia no coincide con ${source}.`,
       pageId: exportSeen.pageId,
       earlierPageId: earlier.pageId,
-      fieldPath: "rabies batch",
+      documentId: exportSeen.documentId,
+      earlierDocumentId: earlier.documentId,
+      fieldPath: "pets.0.rabies.0.batch",
+      earlierFieldPath: "pets.0.rabies.0.batch",
+      leftLabel: "export certificate",
+      rightLabel: source,
     }));
   }
 }
@@ -1204,6 +1238,27 @@ function compareOwner(findings: Finding[], exportSeen: Seen, earlier: Seen, sour
     }));
     return;
   }
+  const earlierParts = earlier.value.split(/\s*[\/|]\s*/).map((part) => part.trim()).filter(Boolean);
+  const exportParts = exportSeen.value.split(/\s*[\/|]\s*/).map((part) => part.trim()).filter(Boolean);
+  const matched = exportParts.some((left) => earlierParts.some((right) => nameTokens(left).join(" ") === nameTokens(right).join(" ")));
+  if (matched) return;
+  const firstNameOnly = exportParts.some((left) => earlierParts.some((right) => {
+    const aFirst = nameTokens(left)[0];
+    const bFirst = nameTokens(right)[0];
+    return Boolean(aFirst && bFirst && aFirst === bFirst && nameTokens(left).join(" ") !== nameTokens(right).join(" "));
+  }));
+  if (firstNameOnly) {
+    findings.push(finding({
+      severity: "warning",
+      field: "owner",
+      certificateValue: exportName,
+      earlierValue: earlierName,
+      earlierSource: source,
+      messageEn: `The owner first name matches, but the surname is missing or different. Certificate: ${exportName}. ${source}: ${earlierName}.`,
+      messageEs: `El nombre del propietario coincide, pero el apellido falta o es distinto. Certificado: ${exportName}. ${source}: ${earlierName}.`,
+    }));
+    return;
+  }
   const a = nameTokens(exportSeen.value);
   const b = nameTokens(earlier.value);
   if (a.join(" ") === b.join(" ")) return;
@@ -1238,14 +1293,28 @@ function compareOwner(findings: Finding[], exportSeen: Seen, earlier: Seen, sour
 }
 
 function latestRabies(pets: PetFields[]): VaccineRow | null {
-  const rows = pets.flatMap((pet) => pet.rabies).filter((row) => row.dateGiven.value || row.batch.value);
-  if (rows.length === 0) return null;
+  const current = currentRabies(pets);
+  return current.unread ? null : current.row;
+}
+
+export function currentRabies(pets: PetFields[]): { row: VaccineRow | null; unread: boolean } {
+  const rows = pets.flatMap((pet) => pet.rabies).filter((row) => row.dateGiven.value || row.dateGiven.raw || row.batch.value || row.batch.raw);
+  if (rows.length === 0) return { row: null, unread: false };
+  if (rows.some((row) => !row.dateGiven.value || row.dateGiven.confidence === "unreadable" || row.dateGiven.confidence === "low")) {
+    return { row: null, unread: true };
+  }
   const dated = rows
     .map((row) => ({ row, date: parseDate(row.dateGiven.value) }))
     .filter((item) => item.date);
-  if (dated.length === 0) return rows[rows.length - 1];
+  if (dated.length === 0) return { row: null, unread: true };
   dated.sort((a, b) => compareIso(a.date!, b.date!));
-  return dated[dated.length - 1].row;
+  const newest = dated[dated.length - 1];
+  if (newest.row.dateGiven.confidence === "low" || newest.row.dateGiven.confidence === "unreadable") return { row: null, unread: true };
+  const newestIndex = rows.indexOf(newest.row);
+  if (rows.slice(newestIndex + 1).some((row) => !row.dateGiven.value || row.dateGiven.confidence === "unreadable")) {
+    return { row: null, unread: true };
+  }
+  return { row: newest.row, unread: false };
 }
 
 function pickParasite(rows: ParasiteRow[], kind: "internal" | "external"): ParasiteRow | null {
@@ -1382,27 +1451,15 @@ export function mergeDocs(docs: DocExtraction[], role: DocRole): DocExtraction {
   for (const doc of docs) {
     for (const pet of doc.pets) collected.push(clonePet(pet));
   }
-  if (role === "passport" || role === "cvs" || role === "export_certificate") {
-    merged.pets = mergeAnimalPages(collected).map((pet, index, all) => {
-      if (all.length === 1) return pet;
-      return pet;
-    });
-    if (distinctChips(collected).length <= 1 && collected.length) {
+  if (distinctChips(collected).length <= 1) {
+    merged.pets = mergeAnimalPages(collected);
+    if (merged.pets.length > 1 && collected.length) {
       const target = clonePet(collected[0]);
       for (const extra of collected.slice(1)) mergePet(target, extra);
       merged.pets = [target];
-    } else {
-      merged.pets = collected;
     }
   } else {
-    const pets: PetFields[] = [];
-    for (const pet of collected) {
-      const chip = normalizeChip(pet.microchip.value);
-      const existing = chip ? pets.find((item) => normalizeChip(item.microchip.value) === chip) : pets.length === 1 ? pets[0] : undefined;
-      if (!existing) pets.push(pet);
-      else mergePet(existing, pet);
-    }
-    merged.pets = pets;
+    merged.pets = collected;
   }
   merged.historical = docs.every((doc) => doc.historical);
   return merged;
