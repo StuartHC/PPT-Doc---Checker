@@ -1,0 +1,325 @@
+import { rotateJpeg, shrinkForModel } from "./pages";
+import type { Confidence, PageRead } from "./types";
+
+const SYSTEM = `You read one page of a pet travel document. Transcribe only what is printed or handwritten on THIS page.
+Rules:
+- Copy characters exactly. Do not correct spelling, do not add a missing digit, do not guess a value from what a correct document usually says.
+- If a character is unclear, keep what you can see and set confidence to low. If you cannot read a field, use null and confidence unreadable.
+- The page may be photographed sideways or upside down. Read the text in the orientation it was written.
+- A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Put the most recent rabies row first.
+- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker.
+- Do not use any knowledge of other documents. You are not given the expected values.
+- If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
+- If the page is an older certificate from a previous move, set historical true.
+Return JSON only.`;
+
+const SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: [
+    "readable", "orientation", "docKind", "historical", "certificateNumber", "awbNumber",
+    "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
+    "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
+    "permitPort", "pets", "notes", "fieldConfidence",
+  ],
+  properties: {
+    readable: { type: "boolean" },
+    orientation: { type: "string", enum: ["upright", "rotated", "unknown"] },
+    docKind: { type: "string" },
+    historical: { type: "boolean" },
+    certificateNumber: { type: ["string", "null"] },
+    awbNumber: { type: ["string", "null"] },
+    departureDate: { type: ["string", "null"] },
+    arrivalDate: { type: ["string", "null"] },
+    departureAirport: { type: ["string", "null"] },
+    destinationAirport: { type: ["string", "null"] },
+    destinationCountry: { type: ["string", "null"] },
+    consignee: { type: ["string", "null"] },
+    consignor: { type: ["string", "null"] },
+    owner: { type: ["string", "null"] },
+    permitNumber: { type: ["string", "null"] },
+    permitValidFrom: { type: ["string", "null"] },
+    permitValidUntil: { type: ["string", "null"] },
+    permitPort: { type: ["string", "null"] },
+    notes: { type: ["string", "null"] },
+    fieldConfidence: {
+      type: "object",
+      additionalProperties: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+    },
+    pets: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["name", "microchip", "species", "breed", "sex", "dateOfBirth", "colour", "rabies", "otherVaccines", "parasites"],
+        properties: {
+          name: { type: ["string", "null"] },
+          microchip: { type: ["string", "null"] },
+          species: { type: ["string", "null"] },
+          breed: { type: ["string", "null"] },
+          sex: { type: ["string", "null"] },
+          dateOfBirth: { type: ["string", "null"] },
+          colour: { type: ["string", "null"] },
+          rabies: { type: "array", items: vaccineSchema() },
+          otherVaccines: { type: "array", items: vaccineSchema() },
+          parasites: {
+            type: "array",
+            items: {
+              type: "object",
+              additionalProperties: false,
+              required: ["kind", "date", "product", "manufacturer", "confidence"],
+              properties: {
+                kind: { type: "string", enum: ["internal", "external", "unknown"] },
+                date: { type: ["string", "null"] },
+                product: { type: ["string", "null"] },
+                manufacturer: { type: ["string", "null"] },
+                confidence: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+};
+
+function vaccineSchema() {
+  return {
+    type: "object",
+    additionalProperties: false,
+    required: ["disease", "dateGiven", "validUntil", "vaccineName", "manufacturer", "batch", "confidence"],
+    properties: {
+      disease: { type: ["string", "null"] },
+      dateGiven: { type: ["string", "null"] },
+      validUntil: { type: ["string", "null"] },
+      vaccineName: { type: ["string", "null"] },
+      manufacturer: { type: ["string", "null"] },
+      batch: { type: ["string", "null"] },
+      confidence: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+    },
+  };
+}
+
+export function readerConfigured(): boolean {
+  return Boolean(apiKey());
+}
+
+export function readerModel(): string {
+  return process.env.XAI_MODEL?.trim() || process.env.GROK_MODEL?.trim() || "grok-4.7";
+}
+
+export function readerStatus(): { configured: boolean; model: string; endpoint: string } {
+  return { configured: readerConfigured(), model: readerModel(), endpoint: "https://api.grok.com/v1/responses" };
+}
+
+function apiKey(): string {
+  return process.env.XAI_API_KEY?.trim() || process.env.GROK_API_KEY?.trim() || "";
+}
+
+export async function readPageImage(args: {
+  jpeg: Buffer;
+  pageNumber: number;
+  pageId: string;
+  documentId: string;
+  roleHint: string;
+  filename: string;
+}): Promise<PageRead> {
+  if (!readerConfigured()) {
+    throw new Error("The document reader is not configured. A Grok API key is required.");
+  }
+  const first = await callModel(args.jpeg, args);
+  const needsRetry = !first.readable || first.orientation === "rotated" || weakCritical(first, args.roleHint);
+  if (!needsRetry) return first;
+
+  const rotations: Array<90 | 180 | 270> = first.orientation === "rotated" ? [90, 270, 180] : [90, 270];
+  let best = first;
+  for (const degrees of rotations) {
+    const rotated = await rotateJpeg(args.jpeg, degrees);
+    const next = await callModel(rotated, args);
+    if (score(next, args.roleHint) > score(best, args.roleHint)) best = next;
+    if (best.readable && best.orientation === "upright" && !weakCritical(best, args.roleHint)) break;
+  }
+  return best;
+}
+
+async function callModel(
+  jpeg: Buffer,
+  args: { pageNumber: number; pageId: string; documentId: string; roleHint: string; filename: string },
+): Promise<PageRead> {
+  const image = await shrinkForModel(jpeg);
+  const prompt = [
+    `Staff filed this upload as: ${args.roleHint}.`,
+    `File name: ${args.filename}. Page ${args.pageNumber}.`,
+    "Read this page independently. Transcribe the values that are actually visible.",
+    "For each important field you fill, set fieldConfidence to high, medium, low, or unreadable.",
+    "Important fields include microchip, rabies date, rabies batch, vaccine name, manufacturer, breed, sex, date of birth, species, owner, AWB number, departure date, destination, certificate number, permit validity, and parasite treatment dates.",
+  ].join(" ");
+
+  const body = {
+    model: readerModel(),
+    input: [
+      { role: "system", content: SYSTEM },
+      {
+        role: "user",
+        content: [
+          { type: "input_image", image_url: `data:image/jpeg;base64,${image.toString("base64")}`, detail: "high" },
+          { type: "input_text", text: prompt },
+        ],
+      },
+    ],
+    text: {
+      format: {
+        type: "json_schema",
+        name: "page_read",
+        schema: SCHEMA,
+        strict: true,
+      },
+    },
+  };
+
+  const response = await fetch("https://api.grok.com/v1/responses", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey()}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const detail = await response.text();
+    throw new Error(`Document reader failed (${response.status}): ${detail.slice(0, 300)}`);
+  }
+  const payload = await response.json() as {
+    output_text?: string;
+    output?: { type?: string; content?: { type?: string; text?: string }[] }[];
+  };
+  const text = payload.output_text || payload.output
+    ?.flatMap((item) => item.content ?? [])
+    .map((part) => part.text ?? "")
+    .join("") || "";
+  const parsed = parseJson(text);
+  return normalizePage(parsed, args);
+}
+
+function parseJson(text: string): Record<string, unknown> {
+  const trimmed = text.trim();
+  const start = trimmed.indexOf("{");
+  const end = trimmed.lastIndexOf("}");
+  if (start < 0 || end <= start) throw new Error("The document reader did not return JSON.");
+  return JSON.parse(trimmed.slice(start, end + 1)) as Record<string, unknown>;
+}
+
+function normalizePage(
+  raw: Record<string, unknown>,
+  args: { pageNumber: number; pageId: string; documentId: string },
+): PageRead {
+  const confidence = (raw.fieldConfidence && typeof raw.fieldConfidence === "object")
+    ? raw.fieldConfidence as Record<string, Confidence>
+    : {};
+  const pets = Array.isArray(raw.pets) ? raw.pets.map((pet) => normalizePet(pet)) : [];
+  return {
+    pageNumber: args.pageNumber,
+    pageId: args.pageId,
+    documentId: args.documentId,
+    readable: raw.readable !== false,
+    orientation: raw.orientation === "rotated" || raw.orientation === "upright" ? raw.orientation : "unknown",
+    docKind: typeof raw.docKind === "string" ? raw.docKind : "unknown",
+    historical: raw.historical === true,
+    certificateNumber: str(raw.certificateNumber),
+    awbNumber: str(raw.awbNumber),
+    departureDate: str(raw.departureDate),
+    arrivalDate: str(raw.arrivalDate),
+    departureAirport: str(raw.departureAirport),
+    destinationAirport: str(raw.destinationAirport),
+    destinationCountry: str(raw.destinationCountry),
+    consignee: str(raw.consignee),
+    consignor: str(raw.consignor),
+    owner: str(raw.owner),
+    permitNumber: str(raw.permitNumber),
+    permitValidFrom: str(raw.permitValidFrom),
+    permitValidUntil: str(raw.permitValidUntil),
+    permitPort: str(raw.permitPort),
+    pets,
+    notes: str(raw.notes),
+    fieldConfidence: confidence,
+  };
+}
+
+function normalizePet(raw: unknown): PageRead["pets"][number] {
+  const pet = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return {
+    name: str(pet.name),
+    microchip: str(pet.microchip),
+    species: str(pet.species),
+    breed: str(pet.breed),
+    sex: str(pet.sex),
+    dateOfBirth: str(pet.dateOfBirth),
+    colour: str(pet.colour),
+    rabies: Array.isArray(pet.rabies) ? pet.rabies.map(normalizeVaccine) : [],
+    otherVaccines: Array.isArray(pet.otherVaccines) ? pet.otherVaccines.map(normalizeVaccine) : [],
+    parasites: Array.isArray(pet.parasites) ? pet.parasites.map(normalizeParasite) : [],
+  };
+}
+
+function normalizeVaccine(raw: unknown): PageRead["pets"][number]["rabies"][number] {
+  const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  return {
+    disease: str(row.disease),
+    dateGiven: str(row.dateGiven),
+    validUntil: str(row.validUntil),
+    vaccineName: str(row.vaccineName),
+    manufacturer: str(row.manufacturer),
+    batch: str(row.batch),
+    confidence: conf(row.confidence),
+  };
+}
+
+function normalizeParasite(raw: unknown): PageRead["pets"][number]["parasites"][number] {
+  const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+  const kind = row.kind === "internal" || row.kind === "external" ? row.kind : "unknown";
+  return {
+    kind,
+    date: str(row.date),
+    product: str(row.product),
+    manufacturer: str(row.manufacturer),
+    confidence: conf(row.confidence),
+  };
+}
+
+function str(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : null;
+}
+
+function conf(value: unknown): Confidence {
+  return value === "high" || value === "medium" || value === "low" || value === "unreadable" ? value : "medium";
+}
+
+function weakCritical(page: PageRead, role: string): boolean {
+  if (!page.readable) return true;
+  const low = (key: string) => {
+    const marked = page.fieldConfidence[key];
+    return marked === "low" || marked === "unreadable";
+  };
+  if (role === "export_certificate" || role === "passport" || role === "cvs") {
+    const chip = page.pets.some((pet) => pet.microchip);
+    if (!chip || low("microchip")) return true;
+  }
+  if (role === "awb" && (!page.awbNumber || low("awbNumber"))) return true;
+  if (role === "permit" && (!page.permitValidUntil || low("permitValidUntil"))) return true;
+  return false;
+}
+
+function score(page: PageRead, role: string): number {
+  let points = page.readable ? 2 : 0;
+  if (page.orientation === "upright") points += 1;
+  points += page.pets.filter((pet) => pet.microchip).length * 3;
+  points += page.pets.flatMap((pet) => pet.rabies).filter((row) => row.batch).length * 2;
+  if (page.awbNumber) points += 3;
+  if (page.certificateNumber) points += 2;
+  if (page.permitNumber) points += 2;
+  if (role === "export_certificate" && page.departureDate) points += 1;
+  const lows = Object.values(page.fieldConfidence).filter((value) => value === "low" || value === "unreadable").length;
+  return points - lows;
+}

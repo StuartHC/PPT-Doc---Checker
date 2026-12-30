@@ -1,0 +1,31 @@
+import { sql } from "@/lib/db";
+import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
+import { getCheck, readNextPage } from "@/lib/store";
+
+export const runtime = "nodejs";
+export const maxDuration = 120;
+
+export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
+  const blocked = refuseCrossSite(request);
+  if (blocked) return blocked;
+  const identity = await requireViewer(request);
+  if (identity instanceof Response) return identity;
+  const { id } = await context.params;
+  const check = await getCheck(id, identity.stage);
+  if (!check) return json({ error: "Check not found." }, 404);
+  const body = await request.json().catch(() => ({})) as { retry?: boolean };
+  if (body.retry) {
+    await sql(
+      `update pages set read_status = 'pending', error = null
+       where check_id = $1 and read_status = 'error'`,
+      [id],
+    );
+  }
+  try {
+    const result = await readNextPage(id, identity.stage);
+    return json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Could not read the next page.";
+    return json({ error: message }, 500);
+  }
+}

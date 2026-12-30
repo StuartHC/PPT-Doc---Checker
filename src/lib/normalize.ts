@@ -1,0 +1,190 @@
+const MONTHS: Record<string, number> = {
+  jan: 1, january: 1, enero: 1, ene: 1,
+  feb: 2, february: 2, febrero: 2,
+  mar: 3, march: 3, marzo: 3,
+  apr: 4, april: 4, abril: 4, abr: 4,
+  may: 5, mayo: 5,
+  jun: 6, june: 6, junio: 6,
+  jul: 7, july: 7, julio: 7,
+  aug: 8, august: 8, agosto: 8, ago: 8,
+  sep: 9, sept: 9, september: 9, septiembre: 9, set: 9,
+  oct: 10, october: 10, octubre: 10,
+  nov: 11, november: 11, noviembre: 11,
+  dec: 12, december: 12, diciembre: 12, dic: 12,
+};
+
+export function digitsOnly(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+export function normalizeChip(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const digits = digitsOnly(value);
+  return digits.length ? digits : null;
+}
+
+export function normalizeAwb(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const digits = digitsOnly(value);
+  return digits.length >= 8 ? digits : null;
+}
+
+export function normalizeBatch(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const cleaned = value.toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return cleaned || null;
+}
+
+export function fold(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+}
+
+export function parseDate(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const text = value.trim();
+  if (!text) return null;
+
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (iso) return validYmd(+iso[1], +iso[2], +iso[3]);
+
+  const dmy = text.match(/^(\d{1,2})[\/.\-](\d{1,2})[\/.\-](\d{2,4})$/);
+  if (dmy) {
+    const year = dmy[3].length === 2 ? 2000 + Number(dmy[3]) : Number(dmy[3]);
+    return validYmd(year, Number(dmy[2]), Number(dmy[1]));
+  }
+
+  const named = text.match(/^(\d{1,2})[\/.\-\s]*([A-Za-z]{3,12})[\/.\-\s]*(\d{2,4})$/);
+  if (named) {
+    const month = MONTHS[named[2].toLowerCase()];
+    if (!month) return null;
+    const year = named[3].length === 2 ? 2000 + Number(named[3]) : Number(named[3]);
+    return validYmd(year, month, Number(named[1]));
+  }
+
+  const namedFirst = text.match(/^([A-Za-z]{3,12})\s+(\d{1,2}),?\s+(\d{4})$/);
+  if (namedFirst) {
+    const month = MONTHS[namedFirst[1].toLowerCase()];
+    if (!month) return null;
+    return validYmd(Number(namedFirst[3]), month, Number(namedFirst[2]));
+  }
+
+  return null;
+}
+
+function validYmd(year: number, month: number, day: number): string | null {
+  if (year < 1990 || year > 2100 || month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
+  return `${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function addDays(iso: string, days: number): string {
+  const [y, m, d] = iso.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d + days));
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, "0")}-${String(dt.getUTCDate()).padStart(2, "0")}`;
+}
+
+export function compareIso(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export type SexGroup = "male" | "female" | "unknown";
+
+export function sexGroup(value: string | null | undefined): { group: SexGroup; neutered: boolean | null } {
+  if (!value) return { group: "unknown", neutered: null };
+  const text = fold(value);
+  const neutered = /\b(neutered|castrat|spayed|esteril|mn|fn|mc|fs)\b/.test(text) || /\b(mn|fn)\b/.test(text.replace(/\s/g, ""));
+  if (/\b(female|hembra|f)\b/.test(text) || text === "fn" || text === "fs") {
+    return { group: "female", neutered: neutered || text === "fn" || text === "fs" ? true : neutered ? true : null };
+  }
+  if (/\b(male|macho|m)\b/.test(text) || text === "mn" || text === "mc") {
+    return { group: "male", neutered: text === "mn" || text === "mc" ? true : neutered ? true : null };
+  }
+  if (text === "mn" || text.includes("male neutered") || text.includes("macho castrado")) {
+    return { group: "male", neutered: true };
+  }
+  return { group: "unknown", neutered: null };
+}
+
+export function speciesGroup(value: string | null | undefined): "dog" | "cat" | "other" | "unknown" {
+  if (!value) return "unknown";
+  const text = fold(value);
+  if (/\b(dog|dogs|canine|canina|canino|canis|perro|perra)\b/.test(text)) return "dog";
+  if (/\b(cat|cats|feline|felina|felino|felis|gato|gata)\b/.test(text)) return "cat";
+  if (!text) return "unknown";
+  return "other";
+}
+
+export function airportCode(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const text = fold(value);
+  if (/\bmad\b/.test(text) || text.includes("madrid") || text.includes("barajas")) return "MAD";
+  if (/\bdxb\b/.test(text) || text.includes("dubai")) return "DXB";
+  if (/\bauh\b/.test(text) || text.includes("abu dhabi")) return "AUH";
+  if (/\bdoh\b/.test(text) || text.includes("doha")) return "DOH";
+  if (/\bbcn\b/.test(text) || text.includes("barcelona")) return "BCN";
+  if (/\bagp\b/.test(text) || text.includes("malaga")) return "AGP";
+  const code = value.toUpperCase().match(/\b[A-Z]{3}\b/);
+  return code ? code[0] : text || null;
+}
+
+export function countryCode(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const text = fold(value);
+  if (text.includes("united arab") || text.includes("uae") || text === "ae" || text.includes("emirates") || text.includes("dubai")) {
+    return "AE";
+  }
+  if (text.includes("spain") || text.includes("espana") || text === "es") return "ES";
+  if (text.includes("united kingdom") || text === "uk" || text === "gb" || text.includes("great britain")) return "GB";
+  return text || null;
+}
+
+export function nameTokens(value: string): string[] {
+  return fold(value)
+    .split(" ")
+    .filter((token) => token.length > 1 && !["c", "o", "co", "llc", "sl", "the", "and", "y"].includes(token));
+}
+
+export function levenshtein(a: string, b: string): number {
+  if (a === b) return 0;
+  const rows = a.length + 1;
+  const cols = b.length + 1;
+  const grid = Array.from({ length: rows }, () => new Array<number>(cols).fill(0));
+  for (let i = 0; i < rows; i++) grid[i][0] = i;
+  for (let j = 0; j < cols; j++) grid[0][j] = j;
+  for (let i = 1; i < rows; i++) {
+    for (let j = 1; j < cols; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      grid[i][j] = Math.min(grid[i - 1][j] + 1, grid[i][j - 1] + 1, grid[i - 1][j - 1] + cost);
+    }
+  }
+  return grid[a.length][b.length];
+}
+
+export function similarText(a: string, b: string): boolean {
+  const left = fold(a);
+  const right = fold(b);
+  if (!left || !right) return false;
+  if (left === right) return true;
+  if (left.includes(right) || right.includes(left)) return true;
+  const distance = levenshtein(left.replace(/ /g, ""), right.replace(/ /g, ""));
+  const limit = Math.max(left.length, right.length) >= 8 ? 2 : 1;
+  return distance <= limit;
+}
+
+export function breedTokens(value: string): string[] {
+  return fold(value)
+    .replace(/\bx\b/g, " ")
+    .replace(/\bcross\b/g, " ")
+    .split(" ")
+    .filter((token) => token && !["mix", "mixed", "crossbreed"].includes(token));
+}
+
+export function confident(confidence: string | undefined): boolean {
+  return confidence === "high" || confidence === "medium";
+}
