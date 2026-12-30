@@ -18,12 +18,12 @@ test("a microchip missing a digit is a problem", () => {
   });
   assert.equal(result.outcome, "problems");
   const chipProblems = result.findings.filter((item) => item.field === "microchip" && item.severity === "problem");
-  assert.equal(chipProblems.length, 1);
+  assert.equal(chipProblems.length, 3);
   assert.equal(chipProblems[0]?.certificateValue, "90011122233344");
-  assert.equal(chipProblems[0]?.earlierValue, "900111222333444");
-  assert.match(chipProblems[0]?.earlierSource ?? "", /passport/);
-  assert.match(chipProblems[0]?.earlierSource ?? "", /CVS/);
-  assert.match(chipProblems[0]?.earlierSource ?? "", /import permit/);
+  assert.ok(chipProblems.some((item) => item.earlierSource === "passport"));
+  assert.ok(chipProblems.some((item) => item.earlierSource === "CVS"));
+  assert.ok(chipProblems.some((item) => item.earlierSource === "import permit"));
+  assert.equal(result.summaryEn, "Problems found.");
 });
 
 test("a wrong rabies batch is a problem", () => {
@@ -38,6 +38,7 @@ test("a wrong rabies batch is a problem", () => {
 test("Male versus male neutered is a warning, not a failure", () => {
   const documents = cleanSet({ exportPet: { sex: "Male" } });
   documents.find((item) => item.role === "passport")!.pets[0].sex = S("MN", "passport");
+  documents.find((item) => item.role === "cvs")!.pets[0].sex = S("MN", "cvs");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.outcome, "all_good");
   assert.ok(result.findings.some((item) => item.field === "sex" && item.severity === "warning"));

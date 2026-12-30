@@ -4,10 +4,12 @@ import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
 import { MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES } from "./limits";
 import { logEvent, safeError } from "./log";
-import { countUploadPages, renderUploadPage, rotateJpeg, splitJpegHalves } from "./pages";
-import { betterPage, fallbackAfterTimeout, pageNeedsAnotherLook, pollDeferredRead, readerEffort, readerModel, startDeferredRead, usableRead } from "./reader";
+import { countUploadPages, cropEnlarge, renderUploadPage, rotateJpeg, splitJpegHalves } from "./pages";
+import { betterPage, fallbackAfterTimeout, pageNeedsAnotherLook, pollDeferredCropRead, pollDeferredRead, readerEffort, readerModel, startDeferredCropRead, startDeferredRead, usableRead } from "./reader";
+import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
+import { cropsForPage, fieldsNeedingThirdRead, impossibleDateFields, markUnread, needsVerify, reconcilePage } from "./verify";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
 
 export interface CheckRow {
@@ -386,24 +388,41 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
 
   const latest = await loadReadPages(checkId);
   const total = latest.length;
-  const doneCount = latest.filter((page) => page.read_status === "read").length;
   const failures = latest
     .filter((page) => page.read_status === "error")
     .map((page) => ({ filename: page.filename, pageNumber: page.page_number, error: page.error || "Could not read this page." }));
-  const remaining = latest.filter((page) => page.read_status === "pending" || page.read_status === "reading");
-  const current = remaining[0] ?? latest.find((page) => page.read_status === "error");
-  if (remaining.length === 0) await finishDocuments(checkId);
-  else await touch(checkId, "reading");
+  const verifying = latest.filter((page) => page.read_status === "verifying" || page.read_status === "verify_reading");
+  for (const page of verifying) {
+    if (Date.now() > deadline) break;
+    await verifyOne(page);
+  }
+  const afterVerify = await loadReadPages(checkId);
+  const remaining = afterVerify.filter((page) => page.read_status === "pending" || page.read_status === "reading" || page.read_status === "verifying" || page.read_status === "verify_reading");
+  const current = remaining[0] ?? afterVerify.find((page) => page.read_status === "error");
+  if (remaining.length === 0) {
+    await finishDocuments(checkId);
+    const crossed = await crossCheckDifferences(checkId, stage, deadline);
+    if (!crossed) {
+      return {
+        done: false,
+        waiting: true,
+        pagesDone: afterVerify.filter((page) => page.read_status === "read").length,
+        pagesTotal: afterVerify.length,
+        failures: afterVerify.filter((page) => page.read_status === "error").map((page) => ({ filename: page.filename, pageNumber: page.page_number, error: page.error || "Could not read this page." })),
+      };
+    }
+  } else await touch(checkId, "reading");
+  const donePages = (remaining.length === 0 ? afterVerify : latest);
   return {
     done: remaining.length === 0,
-    waiting: remaining.some((page) => page.read_status === "reading"),
+    waiting: remaining.some((page) => page.read_status === "reading" || page.read_status === "verify_reading"),
     pageId: current?.id,
     pageNumber: current?.page_number,
     pageCount: current ? latest.filter((page) => page.document_id === current.document_id).length : undefined,
     documentId: current?.document_id,
     filename: current?.filename,
     role: current?.role,
-    pagesDone: doneCount,
+    pagesDone: donePages.filter((page) => page.read_status === "read").length,
     pagesTotal: total,
     failures,
   };
@@ -420,6 +439,14 @@ type ReadPage = PageRow & {
   read_effort: string | null;
   read_fallback: string | null;
   split_top_json: PageRead | null;
+  verify_json: VerifyState | null;
+  verify_id: string | null;
+};
+
+type VerifyState = {
+  phase: "second" | "third" | "reread";
+  first: PageRead;
+  second?: { name: string; value: string | null; confidence: "high" | "medium" | "low" | "unreadable"; ambiguous: string[] }[];
 };
 
 async function loadReadPages(checkId: string): Promise<ReadPage[]> {
@@ -427,6 +454,7 @@ async function loadReadPages(checkId: string): Promise<ReadPage[]> {
     `select p.id, p.document_id, p.check_id, p.page_number, p.width, p.height, p.read_status,
             p.extraction_json, p.error, p.text_layer, p.image_jpeg, p.read_attempt, p.read_rotation,
             p.deferred_id, p.deferred_id_b, p.read_started_ms, p.read_effort, p.read_fallback, p.split_top_json,
+            p.verify_json, p.verify_id,
             d.role, d.filename
      from pages p join documents d on d.id = p.document_id
      where p.check_id = $1
@@ -450,7 +478,7 @@ async function startOne(page: ReadPage) {
     if (textRead && !textMissingField(textRead, page.role)) {
       await sql(
         `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_model = 'text', read_duration_ms = $3, read_http_status = 200, read_error_type = null where id = $1`,
-        [page.id, JSON.stringify(textRead), Date.now() - started],
+        [page.id, JSON.stringify(applyAwbYear(textRead, page.role)), Date.now() - started],
       );
       return;
     }
@@ -583,11 +611,21 @@ async function pollOne(page: ReadPage) {
       );
       return;
     }
+    const finished = applyAwbYear(best, page.role);
+    if (needsVerify(page.role)) {
+      await sql(
+        `update pages set read_status = 'verifying', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
+                read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null,
+                read_prompt_tokens = $4, read_completion_tokens = $5, verify_json = $6::jsonb, verify_id = null where id = $1`,
+        [page.id, JSON.stringify(finished), Date.now() - started, polled.promptTokens, polled.completionTokens, JSON.stringify({ phase: "second", first: finished })],
+      );
+      return;
+    }
     await sql(
       `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
               read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null,
               read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
-      [page.id, JSON.stringify(best), Date.now() - started, polled.promptTokens, polled.completionTokens],
+      [page.id, JSON.stringify(finished), Date.now() - started, polled.promptTokens, polled.completionTokens],
     );
   } catch (error) {
     await handleReadFailure(page, error, started);
@@ -682,6 +720,165 @@ function mergeHalfReads(top: PageRead, bottom: PageRead): PageRead {
   return merged;
 }
 
+function applyAwbYear(page: PageRead, role: string): PageRead {
+  if (role !== "awb" || !page.departureDate) return page;
+  const worked = yearFromExecution(page.departureDate, page.executionDate || page.issueDate);
+  if (!worked) return page;
+  return { ...page, departureDate: worked.value, departureDateWorkedOut: worked.workedOut };
+}
+
+async function verifyOne(page: ReadPage) {
+  const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
+  const state = page.verify_json ?? { phase: "second" as const, first: page.extraction_json! };
+  if (!state.first) {
+    await sql(`update pages set read_status = 'read' where id = $1`, [page.id]);
+    return;
+  }
+  try {
+    if (page.read_status === "verify_reading" && page.verify_id) {
+      const polled = await pollDeferredCropRead(page.verify_id);
+      if (!polled.ready) return;
+      if (state.phase === "second") {
+        const disagree = fieldsNeedingThirdRead(state.first, polled.fields);
+        if (disagree.length) {
+          const crops = await cropsForPage(jpeg, state.first);
+          const job = await startDeferredCropRead({ images: crops, pageNumber: page.page_number, effort: "medium" });
+          await sql(
+            `update pages set read_status = 'verify_reading', verify_id = $2, verify_json = $3::jsonb where id = $1`,
+            [page.id, job.requestId, JSON.stringify({ ...state, phase: "third", second: polled.fields })],
+          );
+          return;
+        }
+        const reconciled = reconcilePage(state.first, polled.fields);
+        const badDates = impossibleDateFields(reconciled);
+        if (badDates.length) {
+          const crops = await cropsForPage(jpeg, reconciled);
+          const job = await startDeferredCropRead({ images: crops, pageNumber: page.page_number, effort: "medium" });
+          await sql(
+            `update pages set read_status = 'verify_reading', verify_id = $2, verify_json = $3::jsonb, extraction_json = $4::jsonb where id = $1`,
+            [page.id, job.requestId, JSON.stringify({ phase: "reread", first: reconciled, second: polled.fields }), JSON.stringify(reconciled)],
+          );
+          return;
+        }
+        await sql(
+          `update pages set read_status = 'read', extraction_json = $2::jsonb, verify_id = null, verify_json = $3::jsonb where id = $1`,
+          [page.id, JSON.stringify(reconciled), JSON.stringify({ ...state, phase: "second", second: polled.fields })],
+        );
+        return;
+      }
+      if (state.phase === "third") {
+        const reconciled = reconcilePage(state.first, state.second ?? [], polled.fields);
+        await sql(
+          `update pages set read_status = 'read', extraction_json = $2::jsonb, verify_id = null where id = $1`,
+          [page.id, JSON.stringify(reconciled)],
+        );
+        return;
+      }
+      const reread = reconcilePage(state.first, polled.fields);
+      const stillBad = impossibleDateFields(reread);
+      const kept = stillBad.length ? markUnread(reread, stillBad) : reread;
+      await sql(
+        `update pages set read_status = 'read', extraction_json = $2::jsonb, verify_id = null where id = $1`,
+        [page.id, JSON.stringify(kept)],
+      );
+      return;
+    }
+    const crops = await cropsForPage(jpeg, state.first);
+    const job = await startDeferredCropRead({ images: crops, pageNumber: page.page_number, effort: "medium" });
+    await sql(
+      `update pages set read_status = 'verify_reading', verify_id = $2, verify_json = $3::jsonb where id = $1`,
+      [page.id, job.requestId, JSON.stringify(state)],
+    );
+  } catch (error) {
+    const kept = state.first;
+    for (const key of Object.keys(kept.fieldConfidence)) {
+      if (kept.fieldConfidence[key] === "high") kept.fieldConfidence[key] = "medium";
+    }
+    await sql(
+      `update pages set read_status = 'read', extraction_json = $2::jsonb, verify_id = null, read_error_type = $3 where id = $1`,
+      [page.id, JSON.stringify(kept), "verify_failed"],
+    );
+    logEvent("page_verify", { status: "kept_first_at_medium", pageNumber: page.page_number, modelError: safeError(error) });
+  }
+}
+
+async function crossCheckDifferences(checkId: string, stage: string, deadline: number): Promise<boolean> {
+  const rows = await sql<{ cross_verify_json: { done?: boolean; pending?: { pageId: string; field: string }[]; jobId?: string; current?: { pageId: string; field: string } } | null }>(
+    `select cross_verify_json from checks where id = $1`,
+    [checkId],
+  );
+  const state = rows[0]?.cross_verify_json ?? {};
+  if (state.done) return true;
+  if (state.jobId && state.current) {
+    if (Date.now() > deadline) return false;
+    try {
+      const polled = await pollDeferredCropRead(state.jobId);
+      if (!polled.ready) return false;
+      const pages = await sql<{ extraction_json: PageRead | null }>(`select extraction_json from pages where id = $1`, [state.current.pageId]);
+      const page = pages[0]?.extraction_json;
+      const close = polled.fields[0];
+      if (page && close?.value) {
+        const next = structuredClone(page);
+        next.notes = [next.notes, "A close-up re-read was made after two papers differed. The close-up value was kept as read."].filter(Boolean).join(" ");
+        await sql(`update pages set extraction_json = $2::jsonb where id = $1`, [state.current.pageId, JSON.stringify(applyCloseUp(next, state.current.field, close.value, close.confidence, close.ambiguous))]);
+      }
+      const pending = (state.pending ?? []).filter((item) => !(item.pageId === state.current?.pageId && item.field === state.current?.field));
+      await sql(`update checks set cross_verify_json = $2::jsonb where id = $1`, [checkId, JSON.stringify({ pending, done: pending.length === 0 })]);
+      if (pending.length === 0) {
+        await finishDocuments(checkId);
+        return true;
+      }
+      return false;
+    } catch {
+      await sql(`update checks set cross_verify_json = $2::jsonb where id = $1`, [checkId, JSON.stringify({ done: true })]);
+      return true;
+    }
+  }
+  const result = await runCompare(checkId, stage);
+  const pending = result.findings
+    .filter((item) => (item.severity === "problem" || item.severity === "check") && item.pageId && item.earlierPageId)
+    .flatMap((item) => [
+      { pageId: item.pageId!, field: item.field },
+      { pageId: item.earlierPageId!, field: item.field },
+    ]);
+  const unique = pending.filter((item, index) => pending.findIndex((other) => other.pageId === item.pageId && other.field === item.field) === index);
+  if (!unique.length) {
+    await sql(`update checks set cross_verify_json = $2::jsonb where id = $1`, [checkId, JSON.stringify({ done: true })]);
+    return true;
+  }
+  const current = unique[0];
+  const image = await getPageImage(current.pageId, checkId);
+  if (!image) {
+    await sql(`update checks set cross_verify_json = $2::jsonb where id = $1`, [checkId, JSON.stringify({ pending: unique.slice(1), done: unique.length <= 1 })]);
+    return unique.length <= 1;
+  }
+  const crop = await cropEnlarge(image);
+  const job = await startDeferredCropRead({
+    images: [{ jpeg: crop, label: `Close-up of the ${current.field} area. Transcribe only what is visible. No expected value is given.` }],
+    pageNumber: 1,
+    effort: "medium",
+  });
+  await sql(
+    `update checks set cross_verify_json = $2::jsonb where id = $1`,
+    [checkId, JSON.stringify({ pending: unique, jobId: job.requestId, current })],
+  );
+  return false;
+}
+
+function applyCloseUp(page: PageRead, field: string, value: string, confidence: PageRead["fieldConfidence"][string], ambiguous: string[]): PageRead {
+  const next = structuredClone(page);
+  next.ambiguous = { ...(next.ambiguous ?? {}), [field]: ambiguous };
+  if (field === "microchip" && next.pets[0]) next.pets[0].microchip = value;
+  if (field === "date of birth" && next.pets[0]) next.pets[0].dateOfBirth = value;
+  if (field === "rabies batch" && next.pets[0]?.rabies[0]) next.pets[0].rabies[0].batch = value;
+  if (field === "rabies date" && next.pets[0]?.rabies[0]) next.pets[0].rabies[0].dateGiven = value;
+  if (field === "rabies valid until" && next.pets[0]?.rabies[0]) next.pets[0].rabies[0].validUntil = value;
+  if (field === "rabies vaccine" && next.pets[0]?.rabies[0]) next.pets[0].rabies[0].vaccineName = value;
+  if (field === "rabies manufacturer" && next.pets[0]?.rabies[0]) next.pets[0].rabies[0].manufacturer = value;
+  if (confidence) next.fieldConfidence[field] = confidence;
+  return next;
+}
+
 async function finishDocuments(checkId: string) {
   const docs = await listDocuments(checkId);
   for (const doc of docs) {
@@ -695,7 +892,7 @@ async function finishDocuments(checkId: string) {
     if (failed.length) {
       extraction.unreadablePages.push(...failed.map((page) => page.page_number));
     }
-    const pending = pages.some((page) => page.read_status === "pending" || page.read_status === "reading")
+    const pending = pages.some((page) => page.read_status === "pending" || page.read_status === "reading" || page.read_status === "verifying" || page.read_status === "verify_reading")
       || ((doc.page_count ?? 0) > pages.length);
     await sql(
       `update documents set read_status = $2, extraction_json = $3::jsonb, error = $4 where id = $1`,

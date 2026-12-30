@@ -1,4 +1,4 @@
-import { confident, parseDate } from "./normalize";
+import { confident, normalizeChip, parseDate, yearFromExecution } from "./normalize";
 import type {
   Confidence,
   DocExtraction,
@@ -59,7 +59,30 @@ export function extractionFromPages(
       extraction.certificateNumber = pick(certPages, "certificateNumber", documentId, role, filename);
     }
   }
+  if (role === "awb") {
+    extraction.departureDate = withExecutionYear(extraction.departureDate, pages, documentId, filename);
+    extraction.arrivalDate = withExecutionYear(extraction.arrivalDate, pages, documentId, filename);
+  }
   return extraction;
+}
+
+function withExecutionYear(
+  current: Seen,
+  pages: PageRead[],
+  documentId: string,
+  filename: string,
+): Seen {
+  const execution = pages.map((page) => page.executionDate || page.issueDate).find((value) => parseDate(value));
+  const worked = yearFromExecution(current.value, execution ?? null);
+  if (!worked) return current;
+  return {
+    ...current,
+    value: worked.value,
+    workedOut: worked.workedOut || current.workedOut,
+    documentId,
+    filename,
+    documentRole: "awb",
+  };
 }
 
 export function anexoFromPages(
@@ -72,24 +95,53 @@ export function anexoFromPages(
   return extractionFromPages(documentId, "anexo_c", filename, anexoPages);
 }
 
+export function distinctChips(pets: { microchip: { value: string | null } }[]): string[] {
+  return [...new Set(pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip && chip.length >= 8)))];
+}
+
 function mergePets(pages: PageRead[], documentId: string, role: DocRole, filename: string): PetFields[] {
-  const pets: PetFields[] = [];
+  const mappedPets: PetFields[] = [];
   for (const page of pages) {
     if (page.docKind === "anexo_c") continue;
     for (const pet of page.pets) {
       const mapped = mapPet(pet, page, documentId, role, filename);
       if (!hasPetSignal(mapped)) continue;
-      const chip = mapped.microchip.value?.replace(/\D/g, "") ?? "";
-      const existing = chip
-        ? pets.find((item) => (item.microchip.value ?? "").replace(/\D/g, "") === chip)
-        : pets.length === 1 && page.pets.length === 1
-          ? pets[0]
-          : undefined;
-      if (!existing) pets.push(mapped);
-      else absorbPet(existing, mapped);
+      mappedPets.push(mapped);
     }
   }
+  if (role === "passport" || role === "cvs" || role === "export_certificate") {
+    return mergeAnimalPages(mappedPets);
+  }
+  const pets: PetFields[] = [];
+  for (const mapped of mappedPets) {
+    const chip = normalizeChip(mapped.microchip.value) ?? "";
+    const existing = chip
+      ? pets.find((item) => normalizeChip(item.microchip.value) === chip)
+      : pets.length === 1
+        ? pets[0]
+        : undefined;
+    if (!existing) pets.push(mapped);
+    else absorbPet(existing, mapped);
+  }
   return pets;
+}
+
+export function mergeAnimalPages(pets: PetFields[]): PetFields[] {
+  if (pets.length <= 1) return pets;
+  const chips = distinctChips(pets);
+  if (chips.length > 1) return pets;
+  const merged = clonePetFields(pets[0]);
+  for (const extra of pets.slice(1)) absorbPet(merged, extra);
+  return [merged];
+}
+
+function clonePetFields(pet: PetFields): PetFields {
+  return {
+    ...pet,
+    rabies: [...pet.rabies],
+    otherVaccines: [...pet.otherVaccines],
+    parasites: [...pet.parasites],
+  };
 }
 
 function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole, filename: string): PetFields {
@@ -106,6 +158,7 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
       documentId,
       documentRole: role,
       filename,
+      ambiguous: page.ambiguous?.[key],
     });
   return {
     name: stamp(pet.name, "name"),
@@ -197,6 +250,8 @@ function pick(
       documentId,
       documentRole: role,
       filename,
+      ambiguous: page.ambiguous?.[String(key)],
+      workedOut: key === "departureDate" ? page.departureDateWorkedOut : undefined,
     });
     if (!best.value || rank[candidate.confidence] > rank[best.confidence]) best = candidate;
   }

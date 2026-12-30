@@ -259,11 +259,14 @@ export function Checker({ checkId }: { checkId?: string }) {
   async function rereadAll() {
     if (!checkId) return;
     setBusy(copy.reading);
+    setError("");
+    setCanRetryRead(false);
     await fetch(`/api/checks/${checkId}/read`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ reread: true }),
     });
+    await refreshDetail(checkId);
     setBusy("");
     await readAll(false);
   }
@@ -405,7 +408,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           </div>
           <p className="step-now">{copy.currentStep}: {step === 1 ? copy.step1 : step === 2 ? copy.step2 : copy.step3}</p>
 
-          {step === 3 && result && <ResultView result={result} detail={detail} lang={lang} copy={copy} onSaved={() => refreshDetail(checkId)} />}
+          {step === 3 && result && <ResultView result={result} detail={detail} lang={lang} copy={copy} checkId={checkId} onSaved={() => refreshDetail(checkId)} />}
           {step === 3 && !result && (
             <section className="card">
               <h2>{copy.step3}</h2>
@@ -640,6 +643,7 @@ function ResultView(props: {
   lang: Lang;
   copy: ReturnType<typeof t>;
   onSaved: () => void;
+  checkId: string;
 }) {
   const { result, copy, lang } = props;
   const banner = result.outcome === "all_good" ? "good" : result.outcome === "problems" ? "bad" : "look";
@@ -648,7 +652,7 @@ function ResultView(props: {
   const [focus, setFocus] = useState<Finding | null>(null);
   const groups = useMemo(() => ({
     problems: result.findings.filter((item) => item.severity === "problem"),
-    look: result.findings.filter((item) => item.severity === "unreadable" || item.severity === "missing"),
+    look: result.findings.filter((item) => item.severity === "unreadable" || item.severity === "missing" || item.severity === "check"),
     warnings: result.findings.filter((item) => item.severity === "warning"),
   }), [result]);
 
@@ -661,9 +665,10 @@ function ResultView(props: {
     <section className="card">
       <div className={`banner ${banner}`}>{title}</div>
       <p>{lang === "es" ? result.summaryEs : result.summaryEn}</p>
-      <FindingList title={copy.problemsList} items={groups.problems} lang={lang} copy={copy} onPick={correct} />
-      <FindingList title={copy.lookList} items={groups.look} lang={lang} copy={copy} onPick={correct} />
-      <FindingList title={copy.warnings} items={groups.warnings} lang={lang} copy={copy} onPick={correct} />
+      <FindingList title={copy.problemsList} items={groups.problems} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
+      <FindingList title={copy.checkList} items={groups.look.filter((item) => item.severity === "check")} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
+      <FindingList title={copy.lookList} items={groups.look.filter((item) => item.severity !== "check")} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
+      <FindingList title={copy.warnings} items={groups.warnings} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
       <ReviewPanel
         detail={props.detail}
         copy={copy}
@@ -677,7 +682,7 @@ function ResultView(props: {
   );
 }
 
-function FindingList({ title, items, lang, copy, onPick }: { title: string; items: Finding[]; lang: Lang; copy: ReturnType<typeof t>; onPick: (item: Finding) => void }) {
+function FindingList({ title, items, lang, copy, onPick, checkId }: { title: string; items: Finding[]; lang: Lang; copy: ReturnType<typeof t>; onPick: (item: Finding) => void; checkId: string }) {
   if (!items.length) return null;
   return (
     <div style={{ marginTop: 12 }}>
@@ -704,6 +709,12 @@ function FindingList({ title, items, lang, copy, onPick }: { title: string; item
                 )}
               </div>
               <div className="muted small">{lang === "es" ? item.messageEs : item.messageEn}</div>
+              {item.severity === "check" && (item.pageId || item.earlierPageId) && (
+                <div className="closeups">
+                  {item.pageId && <img className="page-img" src={`/api/checks/${checkId}/pages/${item.pageId}`} alt="" />}
+                  {item.earlierPageId && <img className="page-img" src={`/api/checks/${checkId}/pages/${item.earlierPageId}`} alt="" />}
+                </div>
+              )}
             </>
           ) : (
             <div>{lang === "es" ? item.messageEs : item.messageEn}</div>
@@ -715,14 +726,15 @@ function FindingList({ title, items, lang, copy, onPick }: { title: string; item
   );
 }
 
-type Reading = { path: string; label: string; value: string; pageId?: string };
+type Reading = { path: string; label: string; value: string; pageId?: string; confidence?: string; ambiguous?: string[] };
 
 function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
   const extraction = doc.extraction_json;
   if (!extraction) return [];
   const rows: Reading[] = [];
-  const add = (path: string, label: string, seen?: { value: string | null; pageId?: string }) => {
-    rows.push({ path, label, value: seen?.value ?? "", pageId: seen?.pageId });
+  const add = (path: string, label: string, seen?: { value: string | null; pageId?: string; confidence?: string; ambiguous?: string[]; workedOut?: boolean }) => {
+    const mark = seen?.workedOut && seen.value ? `${seen.value} (${lang === "es" ? "año tomado de la fecha de emisión" : "year taken from the execution date"})` : (seen?.value ?? "");
+    rows.push({ path, label, value: mark, pageId: seen?.pageId, confidence: seen?.confidence, ambiguous: seen?.ambiguous });
   };
   add("certificateNumber", fieldLabel("certificate number", lang), extraction.certificateNumber);
   add("awbNumber", fieldLabel("AWB number", lang), extraction.awbNumber);
@@ -774,10 +786,10 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
   const [documentId, setDocumentId] = useState(readable.find((doc) => doc.role === "export_certificate")?.id ?? readable[0]?.id ?? "");
   const selected = readable.find((doc) => doc.id === documentId) ?? readable[0];
   const pages = detail.pages.filter((item) => item.document_id === selected?.id);
-  const readings = selected ? readingsFor(selected, lang) : [];
+  const [pageId, setPageId] = useState(pages[0]?.id ?? "");
+  const readings = selected ? readingsFor(selected, lang).filter((reading) => !pageId || !reading.pageId || reading.pageId === pageId) : [];
   const [fieldPath, setFieldPath] = useState(readings[0]?.path ?? "pets.0.microchip");
   const [value, setValue] = useState(readings[0]?.value ?? "");
-  const [pageId, setPageId] = useState(pages[0]?.id ?? "");
 
   useEffect(() => {
     if (!focus) return;
@@ -844,6 +856,9 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
               <button type="button" key={reading.path} onClick={() => chooseReading(reading)}>
                 <strong>{reading.label}</strong>
                 <div>{reading.value || "—"}</div>
+                {(reading.confidence === "low" || reading.confidence === "unreadable" || reading.confidence === "medium" || reading.ambiguous?.length) && (
+                  <div className="muted small">{reading.confidence === "unreadable" || !reading.value ? copy.unreadValue : copy.lowValue}</div>
+                )}
               </button>
             ))}
           </div>
@@ -863,7 +878,13 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
             </div>
           </form>
           <label>{copy.page}</label>
-          <select value={pageId} onChange={(event) => setPageId(event.target.value)}>
+          <select value={pageId} onChange={(event) => {
+            const nextPage = event.target.value;
+            setPageId(nextPage);
+            const nextReadings = selected ? readingsFor(selected, lang).filter((reading) => !reading.pageId || reading.pageId === nextPage) : [];
+            setFieldPath(nextReadings[0]?.path ?? fieldPath);
+            setValue(nextReadings[0]?.value ?? "");
+          }}>
             {pages.map((item) => <option key={item.id} value={item.id}>{copy.page} {item.page_number}</option>)}
           </select>
         </div>

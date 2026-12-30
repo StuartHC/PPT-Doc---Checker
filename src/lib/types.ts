@@ -20,6 +20,9 @@ export interface Seen {
   documentId?: string;
   documentRole?: DocRole | string;
   filename?: string;
+  ambiguous?: string[];
+  workedOut?: boolean;
+  reads?: string[];
 }
 
 export interface VaccineRow {
@@ -99,9 +102,22 @@ export interface PageRead {
   permitValidFrom: string | null;
   permitValidUntil: string | null;
   permitPort: string | null;
+  issueDate?: string | null;
+  executionDate?: string | null;
   pets: PagePet[];
   notes: string | null;
   fieldConfidence: Record<string, Confidence>;
+  ambiguous?: Record<string, string[]>;
+  regions?: FieldRegion[];
+  departureDateWorkedOut?: boolean;
+}
+
+export interface FieldRegion {
+  field: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 export interface PagePet {
@@ -137,7 +153,7 @@ export interface PageParasite {
 
 export interface Finding {
   id: string;
-  severity: "problem" | "warning" | "unreadable" | "missing";
+  severity: "problem" | "warning" | "unreadable" | "missing" | "check";
   field: string;
   petLabel: string;
   certificateValue: string | null;
@@ -146,6 +162,7 @@ export interface Finding {
   messageEn: string;
   messageEs: string;
   pageId?: string;
+  earlierPageId?: string;
   documentId?: string;
   fieldPath?: string;
 }
