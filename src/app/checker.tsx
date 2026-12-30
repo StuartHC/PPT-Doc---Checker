@@ -1,0 +1,874 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
+import type { CheckResult, DocExtraction, DocRole, Finding } from "@/lib/types";
+
+type CheckSummary = {
+  id: string;
+  title: string;
+  destination: string;
+  status: string;
+  outcome: string | null;
+  updated_at: string;
+  created_by_name: string;
+};
+
+type DocumentInfo = {
+  id: string;
+  role: DocRole;
+  filename: string;
+  read_status: string;
+  extraction_json: DocExtraction | null;
+  error: string | null;
+  page_count: number | null;
+};
+
+type PageInfo = {
+  id: string;
+  document_id: string;
+  page_number: number;
+  read_status: string;
+  error: string | null;
+  read_attempt: number;
+  read_model: string | null;
+  read_duration_ms: number | null;
+  read_http_status: number | null;
+  read_error_type: string | null;
+  read_effort: string | null;
+  read_fallback: string | null;
+  read_prompt_tokens: number | null;
+  read_completion_tokens: number | null;
+  extraction_json: { pets?: unknown } | null;
+};
+
+type Detail = {
+  check: CheckSummary & { result_json: CheckResult | null; destination: string };
+  documents: DocumentInfo[];
+  pages: PageInfo[];
+};
+
+const EARLIER: { role: DocRole; key: "passport" | "cvs" | "awb" | "permit" | "otherDoc"; required: boolean }[] = [
+  { role: "passport", key: "passport", required: true },
+  { role: "cvs", key: "cvs", required: true },
+  { role: "awb", key: "awb", required: true },
+  { role: "permit", key: "permit", required: true },
+  { role: "other", key: "otherDoc", required: false },
+];
+
+export function Checker({ checkId }: { checkId?: string }) {
+  const [lang, setLang] = useState<Lang>("en");
+  const copy = t(lang);
+  const [name, setName] = useState("");
+  const [simulated, setSimulated] = useState(false);
+  const [hosted, setHosted] = useState(false);
+  const [readerReady, setReaderReady] = useState(true);
+  const [checks, setChecks] = useState<CheckSummary[]>([]);
+  const [detail, setDetail] = useState<Detail | null>(null);
+  const [title, setTitle] = useState("");
+  const [destination, setDestination] = useState("AE");
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [stepChosen, setStepChosen] = useState(false);
+  const [listLoaded, setListLoaded] = useState(false);
+  const [canRetryRead, setCanRetryRead] = useState(false);
+
+  useEffect(() => {
+    const saved = localStorage.getItem("ppt-lang");
+    if (saved === "es" || saved === "en") setLang(saved);
+    fetch("/api/me").then((res) => res.json()).then((data) => {
+      setName(data.name ?? "");
+      setSimulated(Boolean(data.simulated));
+      setHosted(Boolean(data.hosted));
+    }).catch(() => undefined);
+    fetch("/api/status").then((res) => res.json()).then((data) => {
+      setReaderReady(Boolean(data.configured));
+      if (data.hosted) setHosted(true);
+    }).catch(() => undefined);
+  }, []);
+
+  useEffect(() => {
+    if (!checkId) refreshList();
+    else refreshDetail(checkId);
+  }, [checkId]);
+
+  async function refreshList() {
+    try {
+      const res = await fetch("/api/checks");
+      const data = await res.json();
+      setChecks(data.checks ?? []);
+    } finally {
+      setListLoaded(true);
+    }
+  }
+
+  async function refreshDetail(id: string) {
+    const res = await fetch(`/api/checks/${id}`);
+    if (!res.ok) {
+      setError("Check not found.");
+      return;
+    }
+    setDetail(await res.json());
+  }
+
+  function toggleLang() {
+    const next = lang === "en" ? "es" : "en";
+    setLang(next);
+    localStorage.setItem("ppt-lang", next);
+  }
+
+  async function createCheck(event: React.FormEvent) {
+    event.preventDefault();
+    setBusy(copy.create);
+    setError("");
+    const res = await fetch("/api/checks", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ title, destination }),
+    });
+    const data = await res.json();
+    setBusy("");
+    if (!res.ok) {
+      setError(data.error || "Could not start the check.");
+      return;
+    }
+    window.location.href = `/checks/${data.check.id}`;
+  }
+
+  async function upload(role: DocRole, files: FileList | null, replace = false) {
+    if (!checkId || !files?.length) return;
+    setError("");
+    const list = Array.from(files);
+    const failures: string[] = [];
+    for (let fileIndex = 0; fileIndex < list.length; fileIndex++) {
+      const file = list[fileIndex];
+      try {
+        await uploadOne(checkId, role, file, replace && fileIndex === 0, (message) => setBusy(message));
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : copy.uploadFailed;
+        failures.push(`${file.name} ${reason}`);
+      }
+      await refreshDetail(checkId);
+    }
+    setBusy("");
+    if (failures.length) setError(failures.join(" "));
+    else if (readerReady) await readAll(false);
+  }
+
+  async function uploadOne(
+    id: string,
+    role: DocRole,
+    file: File,
+    replace: boolean,
+    onProgress: (message: string) => void,
+  ) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const sha256 = await sha256Hex(bytes);
+    onProgress(`${copy.uploading} ${file.name}`);
+    const start = await fetch(`/api/checks/${id}/uploads`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        role,
+        filename: file.name || "photo.jpg",
+        mime: file.type || "application/octet-stream",
+        byteSize: bytes.length,
+        sha256,
+        replace,
+      }),
+    });
+    const started = await start.json().catch(() => ({}));
+    if (start.status === 409 || started.duplicate) {
+      throw new Error(copy.alreadySaved);
+    }
+    if (!start.ok) throw new Error(started.error || copy.uploadFailed);
+    const chunkSize = Number(started.chunkSize);
+    const chunkCount = Number(started.chunkCount);
+    for (let index = 0; index < chunkCount; index++) {
+      onProgress(`${copy.uploading} ${file.name}: ${index + 1}/${chunkCount}`);
+      const chunk = bytes.subarray(index * chunkSize, Math.min(bytes.length, (index + 1) * chunkSize));
+      const put = await fetch(`/api/checks/${id}/uploads/${started.sessionId}/chunks/${index}`, {
+        method: "PUT",
+        headers: { "content-type": "application/octet-stream" },
+        body: chunk,
+      });
+      const saved = await put.json().catch(() => ({}));
+      if (!put.ok) throw new Error(saved.error || copy.uploadFailed);
+    }
+    const complete = await fetch(`/api/checks/${id}/uploads/${started.sessionId}/complete`, { method: "POST" });
+    const finished = await complete.json().catch(() => ({}));
+    if (complete.status === 409 || finished.duplicate) throw new Error(copy.alreadySaved);
+    if (!complete.ok) throw new Error(finished.error || copy.uploadFailed);
+  }
+
+  async function readAll(retry = false) {
+    if (!checkId) return;
+    setError("");
+    setCanRetryRead(false);
+    let guard = 0;
+    try {
+      while (guard < 120) {
+        guard += 1;
+        setBusy(copy.preparing);
+        const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
+        const prep = await prepared.json().catch(() => ({}));
+        if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
+        if (!prep.done) {
+          setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
+          await refreshDetail(checkId);
+          continue;
+        }
+        break;
+      }
+      guard = 0;
+      while (guard < 400) {
+        guard += 1;
+        setBusy(copy.reading);
+        const res = await fetch(`/api/checks/${checkId}/read`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ retry: retry && guard === 1 }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.error || copy.readStopped);
+        const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
+        setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
+        await refreshDetail(checkId);
+        if (data.done) {
+          if (data.failures?.length) {
+            setCanRetryRead(true);
+            setError(data.failures.map((item: { filename: string; pageNumber: number; error: string }) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
+          }
+          break;
+        }
+        if (data.waiting) await new Promise((resolve) => setTimeout(resolve, 1500));
+      }
+      setBusy("");
+    } catch (error) {
+      setBusy("");
+      setCanRetryRead(true);
+      setError(error instanceof Error ? error.message : copy.readStopped);
+      await refreshDetail(checkId);
+    }
+  }
+
+  async function rereadAll() {
+    if (!checkId) return;
+    setBusy(copy.reading);
+    await fetch(`/api/checks/${checkId}/read`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ reread: true }),
+    });
+    setBusy("");
+    await readAll(false);
+  }
+
+  async function retryPage(pageId: string) {
+    if (!checkId) return;
+    setBusy(copy.reading);
+    setError("");
+    const res = await fetch(`/api/checks/${checkId}/read`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ retry: true, pageId }),
+    });
+    const data = await res.json().catch(() => ({}));
+    setBusy("");
+    if (!res.ok) setError(data.error || copy.readStopped);
+    await refreshDetail(checkId);
+    if (!data.done) await readAll(false);
+  }
+
+  async function compare() {
+    if (!checkId) return;
+    setBusy(copy.compare);
+    setError("");
+    const res = await fetch(`/api/checks/${checkId}/compare`, { method: "POST" });
+    const data = await res.json();
+    setBusy("");
+    if (!res.ok) {
+      setError(data.error || "Could not compare.");
+      return;
+    }
+    await refreshDetail(checkId);
+    setStep(3);
+    setStepChosen(true);
+  }
+
+  async function removeCheck() {
+    if (!checkId) return;
+    await fetch(`/api/checks/${checkId}`, { method: "DELETE" });
+    window.location.href = "/";
+  }
+
+  const result = detail?.check.result_json ?? null;
+  const pending = detail?.pages.some((page) => page.read_status === "pending" || page.read_status === "error") ?? false;
+  const hasExport = detail?.documents.some((doc) => doc.role === "export_certificate") ?? false;
+  const hasEarlier = detail?.documents.some((doc) => doc.role !== "export_certificate" && doc.role !== "anexo_c") ?? false;
+
+  useEffect(() => {
+    if (!detail || stepChosen) return;
+    if (detail.check.result_json) setStep(3);
+    else if (detail.documents.some((doc) => doc.role === "export_certificate")) setStep(2);
+    else setStep(1);
+    setStepChosen(true);
+  }, [detail, stepChosen]);
+
+  return (
+    <main className="app">
+      <header className="top">
+        <img className="logo" src="/logo.png" alt="Premier Pet Travel" />
+        <div className="brand">
+          <h1>{copy.subtitle}</h1>
+          <p>{copy.title}{name ? ` · ${name}` : ""}</p>
+        </div>
+        <button className="lang" type="button" onClick={toggleLang}>{lang === "en" ? "ES" : "EN"}</button>
+      </header>
+
+      <div className="notice testing">{copy.testingNotice}</div>
+      {simulated && !hosted && <div className="notice">{copy.simulated}</div>}
+      {!readerReady && <div className="notice">{copy.readerMissing}</div>}
+      {error && (
+        <div className="notice">
+          <p>{error}</p>
+          {canRetryRead && checkId && (
+            <button className="primary" type="button" onClick={() => readAll(true)}>{copy.tryAgain}</button>
+          )}
+        </div>
+      )}
+      {busy && <div className="notice">{busy}</div>}
+
+      {!checkId && (
+        <>
+          <section className="card">
+            <div className="spread">
+              <h2>{copy.title}</h2>
+              <button className="ghost" type="button" onClick={() => setCreating((value) => !value)}>{copy.newCheck}</button>
+            </div>
+            {creating && (
+              <form onSubmit={createCheck}>
+                <label>{copy.petOrAwb}</label>
+                <input value={title} onChange={(event) => setTitle(event.target.value)} required />
+                <label>{copy.destination}</label>
+                <select value={destination} onChange={(event) => setDestination(event.target.value)}>
+                  <option value="AE">{copy.dubai}</option>
+                  <option value="OTHER">{copy.other}</option>
+                </select>
+                <div style={{ marginTop: 14 }}>
+                  <button className="primary" type="submit">{copy.create}</button>
+                </div>
+              </form>
+            )}
+          </section>
+          {!listLoaded && <p className="muted" style={{ marginTop: 16 }}>{copy.loading}</p>}
+          {listLoaded && checks.length === 0 && <p className="muted" style={{ marginTop: 16 }}>{copy.empty}</p>}
+          {checks.map((check) => (
+            <Link className="check-link" href={`/checks/${check.id}`} key={check.id}>
+              <div className="spread">
+                <strong>{check.title}</strong>
+                <OutcomePill outcome={check.outcome} copy={copy} />
+              </div>
+              <div className="muted small">{check.destination === "AE" ? copy.dubai : copy.other} · {check.created_by_name}</div>
+            </Link>
+          ))}
+        </>
+      )}
+
+      {checkId && detail && (
+        <>
+          <div className="spread" style={{ marginTop: 14 }}>
+            <Link className="text-link" href="/">{copy.back}</Link>
+            <button className="quiet" type="button" onClick={() => setConfirmDelete(true)}>{copy.delete}</button>
+          </div>
+          {confirmDelete && (
+            <div className="notice">
+              <p>{copy.confirmDelete}</p>
+              <div className="row">
+                <button className="danger" type="button" onClick={removeCheck}>{copy.confirmDeleteAction}</button>
+                <button className="ghost" type="button" onClick={() => setConfirmDelete(false)}>{copy.cancel}</button>
+              </div>
+            </div>
+          )}
+          <section className="card">
+            <h2>{detail.check.title}</h2>
+            <p className="muted">{detail.check.destination === "AE" ? copy.dubai : copy.other}</p>
+          </section>
+          <div className="steps" role="tablist" aria-label={copy.currentStep}>
+            <button type="button" className={step === 1 ? "current" : hasEarlier ? "done" : ""} aria-current={step === 1 ? "step" : undefined} onClick={() => { setStep(1); setStepChosen(true); }}>{copy.step1}</button>
+            <button type="button" className={step === 2 ? "current" : hasExport ? "done" : ""} aria-current={step === 2 ? "step" : undefined} onClick={() => { setStep(2); setStepChosen(true); }}>{copy.step2}</button>
+            <button type="button" className={step === 3 ? "current" : result ? "done" : ""} aria-current={step === 3 ? "step" : undefined} onClick={() => { setStep(3); setStepChosen(true); }}>{copy.step3}</button>
+          </div>
+          <p className="step-now">{copy.currentStep}: {step === 1 ? copy.step1 : step === 2 ? copy.step2 : copy.step3}</p>
+
+          {step === 3 && result && <ResultView result={result} detail={detail} lang={lang} copy={copy} onSaved={() => refreshDetail(checkId)} />}
+          {step === 3 && !result && (
+            <section className="card">
+              <h2>{copy.step3}</h2>
+              <p className="muted">{copy.resultPending}</p>
+              <button className="primary" type="button" onClick={() => { setStep(hasExport ? 2 : 1); setStepChosen(true); }}>
+                {hasExport ? copy.step2 : copy.step1}
+              </button>
+            </section>
+          )}
+
+          {step === 1 && (
+            <section className="card">
+              <h2>{copy.step1}</h2>
+              <p className="muted">{copy.earlierHelp}</p>
+              {EARLIER.filter((item) => item.role !== "permit" || detail.check.destination === "AE").map((item) => (
+                <UploadSlot
+                  key={item.role}
+                  label={copy[item.key]}
+                  hint={item.required ? copy.required : copy.optional}
+                  docs={detail.documents.filter((doc) => doc.role === item.role)}
+                  pages={detail.pages}
+                  copy={copy}
+                  lang={lang}
+                  onFiles={(files) => upload(item.role, files)}
+                  onRemove={async (documentId) => {
+                    await fetch(`/api/checks/${checkId}/documents/${documentId}`, { method: "DELETE" });
+                    await refreshDetail(checkId);
+                  }}
+                />
+              ))}
+              <div style={{ marginTop: 14 }}>
+                <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
+                  {busy ? copy.reading : pending || canRetryRead ? copy.retry : copy.read}
+                </button>
+              </div>
+            </section>
+          )}
+
+          {detail.pages.some((page) => page.read_status === "error") && (
+            <section className="card">
+              {detail.pages.filter((page) => page.read_status === "error").map((page) => {
+                const doc = detail.documents.find((item) => item.id === page.document_id);
+                return (
+                  <div className="spread" key={page.id} style={{ marginTop: 8 }}>
+                    <span className="small">{doc?.filename} · {copy.page} {page.page_number}: {page.error}</span>
+                    <button className="ghost" type="button" disabled={Boolean(busy)} onClick={() => retryPage(page.id)}>{copy.retryPage}</button>
+                  </div>
+                );
+              })}
+            </section>
+          )}
+
+          <details className="review-box">
+            <summary>{copy.technical}</summary>
+            {detail.pages.map((page) => {
+              const doc = detail.documents.find((item) => item.id === page.document_id);
+              return (
+                <p className="small" key={page.id}>
+                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}
+                </p>
+              );
+            })}
+          </details>
+
+          <div style={{ marginTop: 12 }}>
+            <button className="ghost" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => { if (window.confirm(copy.confirmReadAgain)) void rereadAll(); }}>{copy.readAgain}</button>
+          </div>
+          {detail.pages.some((page) => page.read_status === "read") && !result && (
+            <ReviewPanel detail={detail} copy={copy} lang={lang} open={false} focus={null} onToggle={() => undefined} onSaved={() => refreshDetail(checkId)} />
+          )}
+
+          {step === 2 && (
+            <section className="card">
+              <h2>{copy.step2}</h2>
+              <p className="muted">{copy.certHelp}</p>
+              <UploadSlot
+                label={copy.certificate}
+                hint={copy.required}
+                docs={detail.documents.filter((doc) => doc.role === "export_certificate")}
+                pages={detail.pages}
+                copy={copy}
+                lang={lang}
+                replaceLabel={hasExport ? copy.replace : undefined}
+                onFiles={(files, replace) => upload("export_certificate", files, Boolean(replace))}
+                onRemove={async (documentId) => {
+                  await fetch(`/api/checks/${checkId}/documents/${documentId}`, { method: "DELETE" });
+                  await refreshDetail(checkId);
+                }}
+              />
+              <UploadSlot
+                label={copy.anexo}
+                hint={copy.optional}
+                docs={detail.documents.filter((doc) => doc.role === "anexo_c")}
+                pages={detail.pages}
+                copy={copy}
+                lang={lang}
+                onFiles={(files) => upload("anexo_c", files)}
+                onRemove={async (documentId) => {
+                  await fetch(`/api/checks/${checkId}/documents/${documentId}`, { method: "DELETE" });
+                  await refreshDetail(checkId);
+                }}
+              />
+              <div className="row" style={{ marginTop: 14 }}>
+                <button className="ghost" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(true)}>{copy.read}</button>
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <button className="primary" type="button" disabled={Boolean(busy) || !hasExport} onClick={compare}>{copy.compare}</button>
+              </div>
+            </section>
+          )}
+
+        </>
+      )}
+    </main>
+  );
+}
+
+function OutcomePill({ outcome, copy }: { outcome: string | null; copy: ReturnType<typeof t> }) {
+  if (outcome === "all_good") return <span className="pill good">{copy.allGood}</span>;
+  if (outcome === "problems") return <span className="pill bad">{copy.problems}</span>;
+  if (outcome === "needs_look") return <span className="pill look">{copy.needsLook}</span>;
+  return <span className="pill">{copy.open}</span>;
+}
+
+function UploadSlot(props: {
+  label: string;
+  hint: string;
+  docs: DocumentInfo[];
+  pages: PageInfo[];
+  copy: ReturnType<typeof t>;
+  lang: Lang;
+  replaceLabel?: string;
+  onFiles: (files: FileList | null, replace?: boolean) => void;
+  onRemove: (documentId: string) => void;
+}) {
+  return (
+    <div className="upload">
+      <div className="spread">
+        <strong>{props.label}</strong>
+        <span className="muted small">{props.hint}</span>
+      </div>
+      {props.docs.map((doc) => {
+        const pages = props.pages.filter((page) => page.document_id === doc.id);
+        return (
+          <div className="spread" key={doc.id} style={{ marginTop: 8 }}>
+            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {statusLabel(doc.read_status, props.copy)}</span>
+            <button className="ghost" type="button" onClick={() => props.onRemove(doc.id)}>{props.copy.remove}</button>
+          </div>
+        );
+      })}
+      <div className="file-row">
+        <label className="file-btn">
+          {props.copy.takePhoto}
+          <input
+            type="file"
+            accept="image/*"
+            capture="environment"
+            onChange={(event) => {
+              props.onFiles(event.target.files, false);
+              event.target.value = "";
+            }}
+          />
+        </label>
+        <label className="file-btn secondary">
+          {props.copy.chooseFile}
+          <input
+            type="file"
+            accept="application/pdf,image/*"
+            multiple
+            onChange={(event) => {
+              props.onFiles(event.target.files, false);
+              event.target.value = "";
+            }}
+          />
+        </label>
+        {props.replaceLabel && (
+          <label className="file-btn secondary">
+            {props.replaceLabel}
+            <input
+              type="file"
+              accept="application/pdf,image/*"
+              multiple
+              onChange={(event) => {
+                props.onFiles(event.target.files, true);
+                event.target.value = "";
+              }}
+            />
+          </label>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function correctionPath(finding: Finding): string | null {
+  if (finding.fieldPath?.startsWith("pets.") || finding.fieldPath === "awbNumber" || finding.fieldPath === "departureDate" || finding.fieldPath === "destinationAirport" || finding.fieldPath === "certificateNumber") {
+    return finding.fieldPath;
+  }
+  if (finding.field === "microchip") return "pets.0.microchip";
+  if (finding.field === "breed") return "pets.0.breed";
+  if (finding.field === "sex") return "pets.0.sex";
+  if (finding.field === "species") return "pets.0.species";
+  if (finding.field === "date of birth") return "pets.0.dateOfBirth";
+  if (finding.field === "rabies batch") return "pets.0.rabies.0.batch";
+  if (finding.field === "rabies date") return "pets.0.rabies.0.dateGiven";
+  if (finding.field === "rabies valid until") return "pets.0.rabies.0.validUntil";
+  if (finding.field === "AWB number") return "awbNumber";
+  if (finding.field === "departure date") return "departureDate";
+  if (finding.field === "destination airport" || finding.field === "destination") return "destinationAirport";
+  if (finding.field === "certificate number") return "certificateNumber";
+  return null;
+}
+
+function statusLabel(status: string, copy: ReturnType<typeof t>): string {
+  if (status === "read") return copy.statusRead;
+  if (status === "error") return copy.statusError;
+  if (status === "preparing") return copy.saved;
+  if (status === "reading") return copy.reading;
+  return copy.statusPending;
+}
+
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  const digest = await crypto.subtle.digest("SHA-256", copy.buffer);
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function ResultView(props: {
+  result: CheckResult;
+  detail: Detail;
+  lang: Lang;
+  copy: ReturnType<typeof t>;
+  onSaved: () => void;
+}) {
+  const { result, copy, lang } = props;
+  const banner = result.outcome === "all_good" ? "good" : result.outcome === "problems" ? "bad" : "look";
+  const title = result.outcome === "all_good" ? copy.allGood : result.outcome === "problems" ? copy.problems : copy.needsLook;
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const [focus, setFocus] = useState<Finding | null>(null);
+  const groups = useMemo(() => ({
+    problems: result.findings.filter((item) => item.severity === "problem"),
+    look: result.findings.filter((item) => item.severity === "unreadable" || item.severity === "missing"),
+    warnings: result.findings.filter((item) => item.severity === "warning"),
+  }), [result]);
+
+  function correct(item: Finding) {
+    setFocus(item);
+    setReviewOpen(true);
+  }
+
+  return (
+    <section className="card">
+      <div className={`banner ${banner}`}>{title}</div>
+      <p>{lang === "es" ? result.summaryEs : result.summaryEn}</p>
+      <FindingList title={copy.problemsList} items={groups.problems} lang={lang} copy={copy} onPick={correct} />
+      <FindingList title={copy.lookList} items={groups.look} lang={lang} copy={copy} onPick={correct} />
+      <FindingList title={copy.warnings} items={groups.warnings} lang={lang} copy={copy} onPick={correct} />
+      <ReviewPanel
+        detail={props.detail}
+        copy={copy}
+        lang={lang}
+        open={reviewOpen}
+        focus={focus}
+        onToggle={setReviewOpen}
+        onSaved={props.onSaved}
+      />
+    </section>
+  );
+}
+
+function FindingList({ title, items, lang, copy, onPick }: { title: string; items: Finding[]; lang: Lang; copy: ReturnType<typeof t>; onPick: (item: Finding) => void }) {
+  if (!items.length) return null;
+  return (
+    <div style={{ marginTop: 12 }}>
+      <h2>{title}</h2>
+      {items.map((item) => (
+        <button className="finding finding-btn" type="button" key={item.id} onClick={() => { if (item.certificateValue || item.earlierValue) onPick(item); }}>
+          <strong>{fieldLabel(item.field, lang)}{item.petLabel ? ` · ${item.petLabel}` : ""}</strong>
+          {(item.certificateValue || item.earlierValue) ? (
+            <>
+              <div className="finding-values">
+                <div>
+                  <span>{copy.certificateValue}</span>
+                  <strong>{item.certificateValue ?? "—"}</strong>
+                </div>
+                <div>
+                  <span>{copy.earlierValue}</span>
+                  <strong>{item.earlierValue ?? "—"}</strong>
+                </div>
+                {item.earlierSource && (
+                  <div>
+                    <span>{copy.source}</span>
+                    <strong>{sourceLabel(item.earlierSource, lang)}</strong>
+                  </div>
+                )}
+              </div>
+              <div className="muted small">{lang === "es" ? item.messageEs : item.messageEn}</div>
+            </>
+          ) : (
+            <div>{lang === "es" ? item.messageEs : item.messageEn}</div>
+          )}
+          {(item.certificateValue || item.earlierValue) && <div className="muted small">{copy.tapToCorrect}</div>}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+type Reading = { path: string; label: string; value: string; pageId?: string };
+
+function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
+  const extraction = doc.extraction_json;
+  if (!extraction) return [];
+  const rows: Reading[] = [];
+  const add = (path: string, label: string, seen?: { value: string | null; pageId?: string }) => {
+    rows.push({ path, label, value: seen?.value ?? "", pageId: seen?.pageId });
+  };
+  add("certificateNumber", fieldLabel("certificate number", lang), extraction.certificateNumber);
+  add("awbNumber", fieldLabel("AWB number", lang), extraction.awbNumber);
+  add("departureDate", fieldLabel("departure date", lang), extraction.departureDate);
+  add("destinationAirport", fieldLabel("destination", lang), extraction.destinationAirport);
+  add("owner", fieldLabel("owner", lang), extraction.owner);
+  add("consignee", lang === "es" ? "Destinatario" : "Consignee", extraction.consignee);
+  add("permitValidUntil", fieldLabel("permit validity", lang), extraction.permitValidUntil);
+  add("permitNumber", lang === "es" ? "Número de permiso" : "Permit number", extraction.permitNumber);
+  add("arrivalDate", fieldLabel("arrival date", lang), extraction.arrivalDate);
+  extraction.pets.forEach((pet, index) => {
+    const prefix = extraction.pets.length > 1 ? `${lang === "es" ? "Animal" : "Pet"} ${index + 1} ` : "";
+    add(`pets.${index}.microchip`, `${prefix}${fieldLabel("microchip", lang)}`, pet.microchip);
+    add(`pets.${index}.species`, `${prefix}${fieldLabel("species", lang)}`, pet.species);
+    add(`pets.${index}.breed`, `${prefix}${fieldLabel("breed", lang)}`, pet.breed);
+    add(`pets.${index}.sex`, `${prefix}${fieldLabel("sex", lang)}`, pet.sex);
+    add(`pets.${index}.dateOfBirth`, `${prefix}${fieldLabel("date of birth", lang)}`, pet.dateOfBirth);
+    pet.rabies.forEach((row, rabiesIndex) => {
+      add(`pets.${index}.rabies.${rabiesIndex}.dateGiven`, `${prefix}${fieldLabel("rabies date", lang)}`, row.dateGiven);
+      add(`pets.${index}.rabies.${rabiesIndex}.validUntil`, `${prefix}${fieldLabel("rabies valid until", lang)}`, row.validUntil);
+      add(`pets.${index}.rabies.${rabiesIndex}.batch`, `${prefix}${fieldLabel("rabies batch", lang)}`, row.batch);
+      add(`pets.${index}.rabies.${rabiesIndex}.vaccineName`, `${prefix}${fieldLabel("rabies vaccine", lang)}`, row.vaccineName);
+      add(`pets.${index}.rabies.${rabiesIndex}.manufacturer`, `${prefix}${fieldLabel("rabies manufacturer", lang)}`, row.manufacturer);
+    });
+    pet.otherVaccines.forEach((row, vaccineIndex) => {
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.vaccineName`, `${prefix}${row.disease || "vaccine"}`, row.vaccineName);
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.dateGiven`, `${prefix}${row.disease || "vaccine"} date`, row.dateGiven);
+      add(`pets.${index}.otherVaccines.${vaccineIndex}.batch`, `${prefix}${row.disease || "vaccine"} batch`, row.batch);
+    });
+    pet.parasites.forEach((row, parasiteIndex) => {
+      add(`pets.${index}.parasites.${parasiteIndex}.product`, `${prefix}${row.kind} product`, row.product);
+      add(`pets.${index}.parasites.${parasiteIndex}.manufacturer`, `${prefix}${row.kind} maker`, row.manufacturer);
+      add(`pets.${index}.parasites.${parasiteIndex}.date`, `${prefix}${row.kind} date`, row.date);
+    });
+  });
+  return rows.filter((row) => row.value || row.path.includes("microchip") || row.path.includes("batch"));
+}
+
+function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
+  detail: Detail;
+  copy: ReturnType<typeof t>;
+  lang: Lang;
+  open: boolean;
+  focus: Finding | null;
+  onToggle: (open: boolean) => void;
+  onSaved: () => void;
+}) {
+  const readable = detail.documents.filter((doc) => doc.extraction_json);
+  const [documentId, setDocumentId] = useState(readable.find((doc) => doc.role === "export_certificate")?.id ?? readable[0]?.id ?? "");
+  const selected = readable.find((doc) => doc.id === documentId) ?? readable[0];
+  const pages = detail.pages.filter((item) => item.document_id === selected?.id);
+  const readings = selected ? readingsFor(selected, lang) : [];
+  const [fieldPath, setFieldPath] = useState(readings[0]?.path ?? "pets.0.microchip");
+  const [value, setValue] = useState(readings[0]?.value ?? "");
+  const [pageId, setPageId] = useState(pages[0]?.id ?? "");
+
+  useEffect(() => {
+    if (!focus) return;
+    const exportDoc = readable.find((doc) => doc.role === "export_certificate") ?? readable[0];
+    const targetId = focus.documentId && readable.some((doc) => doc.id === focus.documentId) ? focus.documentId : exportDoc?.id;
+    if (!targetId) return;
+    const doc = readable.find((item) => item.id === targetId);
+    const nextReadings = doc ? readingsFor(doc, lang) : [];
+    const mapped = correctionPath(focus);
+    const path = mapped && nextReadings.some((reading) => reading.path === mapped)
+      ? mapped
+      : focus.fieldPath && nextReadings.some((reading) => reading.path === focus.fieldPath)
+        ? focus.fieldPath
+        : nextReadings[0]?.path ?? "pets.0.microchip";
+    const reading = nextReadings.find((item) => item.path === path);
+    setDocumentId(targetId);
+    setFieldPath(path);
+    setValue(focus.certificateValue ?? reading?.value ?? "");
+    setPageId(focus.pageId ?? reading?.pageId ?? detail.pages.find((page) => page.document_id === targetId)?.id ?? "");
+    window.setTimeout(() => document.getElementById("reading-review")?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+  }, [focus]);
+
+  if (!selected) return null;
+
+  function chooseDocument(id: string) {
+    const doc = readable.find((item) => item.id === id);
+    const nextPages = detail.pages.filter((item) => item.document_id === id);
+    const nextReadings = doc ? readingsFor(doc, lang) : [];
+    setDocumentId(id);
+    setPageId(nextPages[0]?.id ?? "");
+    setFieldPath(nextReadings[0]?.path ?? "pets.0.microchip");
+    setValue(nextReadings[0]?.value ?? "");
+  }
+
+  function chooseReading(reading: Reading) {
+    setFieldPath(reading.path);
+    setValue(reading.value);
+    if (reading.pageId) setPageId(reading.pageId);
+  }
+
+  async function save(event: React.FormEvent) {
+    event.preventDefault();
+    await fetch(`/api/checks/${detail.check.id}/corrections`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ documentId: selected!.id, fieldPath, value }),
+    });
+    onSaved();
+  }
+
+  return (
+    <details className="review-box" id="reading-review" open={open} onToggle={(event) => onToggle((event.target as HTMLDetailsElement).open)}>
+      <summary>{copy.review}</summary>
+      <p className="muted">{copy.readings}</p>
+      <div className="review">
+        <div>
+          <label>{copy.document}</label>
+          <select value={selected.id} onChange={(event) => chooseDocument(event.target.value)}>
+            {readable.map((doc) => <option key={doc.id} value={doc.id}>{roleLabel(doc.role, lang)}</option>)}
+          </select>
+          <div className="reading-list">
+            {readings.length === 0 && <p className="muted">{copy.noReading}</p>}
+            {readings.map((reading) => (
+              <button type="button" key={reading.path} onClick={() => chooseReading(reading)}>
+                <strong>{reading.label}</strong>
+                <div>{reading.value || "—"}</div>
+              </button>
+            ))}
+          </div>
+          <label>{copy.field}</label>
+          <select value={fieldPath} onChange={(event) => {
+            const next = event.target.value;
+            setFieldPath(next);
+            setValue(readings.find((reading) => reading.path === next)?.value ?? "");
+          }}>
+            {readings.map((reading) => <option key={reading.path} value={reading.path}>{reading.label}</option>)}
+          </select>
+          <label>{copy.corrected}</label>
+          <form onSubmit={save}>
+            <input value={value} onChange={(event) => setValue(event.target.value)} required />
+            <div style={{ marginTop: 10 }}>
+              <button className="primary" type="submit">{copy.saveCorrection}</button>
+            </div>
+          </form>
+          <label>{copy.page}</label>
+          <select value={pageId} onChange={(event) => setPageId(event.target.value)}>
+            {pages.map((item) => <option key={item.id} value={item.id}>{copy.page} {item.page_number}</option>)}
+          </select>
+        </div>
+        {pageId && <img className="page-img" src={`/api/checks/${detail.check.id}/pages/${pageId}`} alt="" />}
+      </div>
+    </details>
+  );
+}
