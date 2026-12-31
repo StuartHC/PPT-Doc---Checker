@@ -225,7 +225,7 @@ export function Checker({ checkId }: { checkId?: string }) {
         break;
       }
       guard = 0;
-      while (guard < 400) {
+      while (guard < 800) {
         guard += 1;
         setBusy(copy.reading);
         const res = await fetch(`/api/checks/${checkId}/read`, {
@@ -238,7 +238,7 @@ export function Checker({ checkId }: { checkId?: string }) {
         const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
         setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
         await refreshDetail(checkId);
-        if (data.done) {
+        if (data.done === true) {
           if (data.failures?.length) {
             setCanRetryRead(true);
             setError(data.failures.map((item: { filename: string; pageNumber: number; error: string }) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
@@ -554,7 +554,7 @@ function UploadSlot(props: {
         const pages = props.pages.filter((page) => page.document_id === doc.id);
         return (
           <div className="spread" key={doc.id} style={{ marginTop: 8 }}>
-            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {statusLabel(doc.read_status, props.copy)}</span>
+            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {emptyRead(doc) ? props.copy.statusEmpty : statusLabel(doc.read_status, props.copy)}</span>
             <button className="ghost" type="button" onClick={() => props.onRemove(doc.id)}>{props.copy.remove}</button>
           </div>
         );
@@ -622,6 +622,13 @@ function correctionPath(finding: Finding): string | null {
   return null;
 }
 
+function emptyRead(doc: DocumentInfo): boolean {
+  if (doc.read_status !== "read" || !doc.extraction_json) return false;
+  const extraction = doc.extraction_json;
+  const pet = extraction.pets[0];
+  return !pet?.microchip.value && !pet?.rabies.length && !extraction.awbNumber.value && !extraction.certificateNumber.value && !extraction.permitNumber.value && !extraction.owner.value;
+}
+
 function statusLabel(status: string, copy: ReturnType<typeof t>): string {
   if (status === "read") return copy.statusRead;
   if (status === "error") return copy.statusError;
@@ -665,6 +672,13 @@ function ResultView(props: {
     <section className="card">
       <div className={`banner ${banner}`}>{title}</div>
       <p>{lang === "es" ? result.summaryEs : result.summaryEn}</p>
+      {result.eyeConfirmed?.length ? (
+        <ul>
+          {result.eyeConfirmed.map((item) => (
+            <li key={`${item.paper}-${item.field}-${item.value}`}>{item.paper}: {item.field} {item.value} · {item.confirmedBy}</li>
+          ))}
+        </ul>
+      ) : null}
       <FindingList title={copy.problemsList} items={groups.problems} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
       <FindingList title={copy.checkList} items={groups.look.filter((item) => item.severity === "check")} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
       <FindingList title={copy.lookList} items={groups.look.filter((item) => item.severity !== "check")} lang={lang} copy={copy} onPick={correct} checkId={props.detail.check.id} />
@@ -682,6 +696,54 @@ function ResultView(props: {
   );
 }
 
+function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: string; copy: ReturnType<typeof t>; lang: Lang }) {
+  const [typed, setTyped] = useState("");
+  const [big, setBig] = useState<string | null>(null);
+  const choices = [...new Set([item.certificateValue, item.earlierValue].filter((value): value is string => Boolean(value)))];
+  async function confirm(value: string, side: "left" | "right") {
+    const paper = side === "left" ? (item.leftLabel || "export certificate") : (item.rightLabel || item.earlierSource || "earlier papers");
+    const documentId = side === "left" ? item.documentId : item.earlierDocumentId;
+    if (!documentId) return;
+    await fetch(`/api/checks/${checkId}/eye`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        documentId,
+        fieldPath: side === "left" ? (item.fieldPath || "pets.0.microchip") : (item.earlierFieldPath || item.fieldPath || "pets.0.microchip"),
+        field: item.field,
+        paper,
+        value,
+      }),
+    });
+    window.location.reload();
+  }
+  return (
+    <div className="closeups">
+      {item.pageId && (
+        <button type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${item.pageId}/closeup?field=${encodeURIComponent(item.field)}`)}>
+          <img className="page-img" src={`/api/checks/${checkId}/pages/${item.pageId}/closeup?field=${encodeURIComponent(item.field)}`} alt="" />
+          <span>{item.leftLabel ? sourceLabel(item.leftLabel, lang) : copy.certificateValue}</span>
+        </button>
+      )}
+      {item.earlierPageId && (
+        <button type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${item.earlierPageId}/closeup?field=${encodeURIComponent(item.field)}`)}>
+          <img className="page-img" src={`/api/checks/${checkId}/pages/${item.earlierPageId}/closeup?field=${encodeURIComponent(item.field)}`} alt="" />
+          <span>{item.rightLabel ? sourceLabel(item.rightLabel, lang) : (item.earlierSource || copy.earlierValue)}</span>
+        </button>
+      )}
+      <div>
+        <p className="small">{copy.confirmEye}</p>
+        {choices.map((value) => (
+          <button key={value} className="ghost" type="button" onClick={() => confirm(value, value === item.certificateValue ? "left" : "right")}>{value}</button>
+        ))}
+        <input value={typed} onChange={(event) => setTyped(event.target.value)} placeholder={copy.typeValue} />
+        <button className="ghost" type="button" onClick={() => typed.trim() && confirm(typed.trim(), "right")}>{copy.confirmEye}</button>
+      </div>
+      {big && <img className="page-img" src={big} alt="" onClick={() => setBig(null)} />}
+    </div>
+  );
+}
+
 function FindingList({ title, items, lang, copy, onPick, checkId }: { title: string; items: Finding[]; lang: Lang; copy: ReturnType<typeof t>; onPick: (item: Finding) => void; checkId: string }) {
   if (!items.length) return null;
   return (
@@ -694,11 +756,11 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
             <>
               <div className="finding-values">
                 <div>
-                  <span>{copy.certificateValue}</span>
+                  <span>{item.leftLabel ? sourceLabel(item.leftLabel, lang) : copy.certificateValue}</span>
                   <strong>{item.certificateValue ?? "—"}</strong>
                 </div>
                 <div>
-                  <span>{copy.earlierValue}</span>
+                  <span>{item.rightLabel ? sourceLabel(item.rightLabel, lang) : copy.earlierValue}</span>
                   <strong>{item.earlierValue ?? "—"}</strong>
                 </div>
                 {item.earlierSource && (
@@ -710,10 +772,7 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
               </div>
               <div className="muted small">{lang === "es" ? item.messageEs : item.messageEn}</div>
               {item.severity === "check" && (item.pageId || item.earlierPageId) && (
-                <div className="closeups">
-                  {item.pageId && <img className="page-img" src={`/api/checks/${checkId}/pages/${item.pageId}`} alt="" />}
-                  {item.earlierPageId && <img className="page-img" src={`/api/checks/${checkId}/pages/${item.earlierPageId}`} alt="" />}
-                </div>
+                <EyeCheck item={item} checkId={checkId} copy={copy} lang={lang} />
               )}
             </>
           ) : (

@@ -27,6 +27,8 @@ export interface Seen {
 
 export interface VaccineRow {
   disease: string | null;
+  table?: string;
+  row?: number;
   dateGiven: Seen;
   validUntil: Seen;
   vaccineName: Seen;
@@ -135,12 +137,16 @@ export interface PagePet {
 
 export interface PageVaccine {
   disease: string | null;
+  table?: string;
+  row?: number;
   dateGiven: string | null;
   validUntil: string | null;
   vaccineName: string | null;
   manufacturer: string | null;
   batch: string | null;
   confidence: Confidence;
+  cells?: Partial<Record<"dateGiven" | "validUntil" | "vaccineName" | "manufacturer" | "batch", Confidence>>;
+  readings?: Partial<Record<"dateGiven" | "validUntil" | "vaccineName" | "manufacturer" | "batch", string[]>>;
 }
 
 export interface PageParasite {
@@ -149,6 +155,9 @@ export interface PageParasite {
   product: string | null;
   manufacturer: string | null;
   confidence: Confidence;
+  table?: string;
+  row?: number;
+  cells?: Partial<Record<"date" | "product" | "manufacturer", Confidence>>;
 }
 
 export interface Finding {
@@ -164,7 +173,21 @@ export interface Finding {
   pageId?: string;
   earlierPageId?: string;
   documentId?: string;
+  earlierDocumentId?: string;
   fieldPath?: string;
+  earlierFieldPath?: string;
+  leftLabel?: string;
+  rightLabel?: string;
+  region?: FieldRegion;
+  earlierRegion?: FieldRegion;
+}
+
+export interface EyeConfirmation {
+  field: string;
+  paper: string;
+  value: string;
+  confirmedBy: string;
+  confirmedAt: string;
 }
 
 export interface CheckResult {
@@ -173,6 +196,7 @@ export interface CheckResult {
   pets: { label: string; microchip: string | null }[];
   summaryEn: string;
   summaryEs: string;
+  eyeConfirmed?: EyeConfirmation[];
 }
 
 export function emptySeen(): Seen {

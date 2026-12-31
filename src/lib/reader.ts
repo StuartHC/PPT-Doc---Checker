@@ -10,7 +10,7 @@ Rules:
 - Compare each handwritten digit with the same writer's other digits on this page. A 2 can look like a 1 or a 7. Do not assume the year from context.
 - List every character you find ambiguous, with the field name.
 - The page may be photographed sideways or upside down. Read the text in the orientation it was written.
-- A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Put the most recent rabies row first.
+- A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Return vaccine and parasite tables as rows in page order, with the table name and the row number starting at 1. Do not reorder rows.
 - Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
@@ -94,13 +94,19 @@ const SCHEMA = {
             items: {
               type: "object",
               additionalProperties: false,
-              required: ["kind", "date", "product", "manufacturer", "confidence"],
+              required: ["kind", "table", "row", "date", "product", "manufacturer", "confidence", "cells"],
               properties: {
                 kind: { type: "string", enum: ["internal", "external", "unknown"] },
+                table: { type: "string" },
+                row: { type: "integer" },
                 date: { type: ["string", "null"] },
                 product: { type: ["string", "null"] },
                 manufacturer: { type: ["string", "null"] },
                 confidence: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+                cells: {
+                  type: "object",
+                  additionalProperties: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+                },
               },
             },
           },
@@ -114,15 +120,21 @@ function vaccineSchema() {
   return {
     type: "object",
     additionalProperties: false,
-    required: ["disease", "dateGiven", "validUntil", "vaccineName", "manufacturer", "batch", "confidence"],
+    required: ["disease", "table", "row", "dateGiven", "validUntil", "vaccineName", "manufacturer", "batch", "confidence", "cells"],
     properties: {
       disease: { type: ["string", "null"] },
+      table: { type: "string" },
+      row: { type: "integer" },
       dateGiven: { type: ["string", "null"] },
       validUntil: { type: ["string", "null"] },
       vaccineName: { type: ["string", "null"] },
       manufacturer: { type: ["string", "null"] },
       batch: { type: ["string", "null"] },
       confidence: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+      cells: {
+        type: "object",
+        additionalProperties: { type: "string", enum: ["high", "medium", "low", "unreadable"] },
+      },
     },
   };
 }
@@ -149,6 +161,76 @@ function apiBase(): string {
 
 export function readerEffort(): string {
   return process.env.XAI_REASONING_EFFORT?.trim() || "low";
+}
+
+export interface OrientRead {
+  rotateNeeded: 0 | 90 | 180 | 270;
+  spread: boolean;
+}
+
+export async function startOrientRead(jpeg: Buffer): Promise<{ requestId: string; httpStatus: number }> {
+  const { reduceForOrient } = await import("./pages");
+  const image = await reduceForOrient(jpeg);
+  const body = {
+    model: readerModel(),
+    deferred: true,
+    reasoning_effort: "low",
+    messages: [
+      { role: "system", content: "Look only at page orientation. Say how far to rotate the image clockwise so the text is upright, and whether the photo shows two facing pages side by side. Return JSON only." },
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${image.toString("base64")}`, detail: "low" } },
+          { type: "text", text: "Return rotateNeeded as 0, 90, 180 or 270, and spread true only if two pages are side by side." },
+        ],
+      },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: {
+        name: "orient_read",
+        strict: true,
+        schema: {
+          type: "object",
+          additionalProperties: false,
+          required: ["rotateNeeded", "spread"],
+          properties: {
+            rotateNeeded: { type: "integer", enum: [0, 90, 180, 270] },
+            spread: { type: "boolean" },
+          },
+        },
+      },
+    },
+  };
+  const response = await fetch(`${apiBase()}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey() || "stand-in"}`, "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(DEFERRED_START_BUDGET_MS),
+  });
+  if (!response.ok) {
+    await response.text();
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as { request_id?: string };
+  if (!payload.request_id) throw Object.assign(new Error("The document reader did not return a job id."), { errorType: "missing_job" });
+  return { requestId: payload.request_id, httpStatus: response.status };
+}
+
+export async function pollOrientRead(requestId: string): Promise<{ ready: false } | { ready: true; orient: OrientRead }> {
+  const response = await fetch(`${apiBase()}/chat/deferred-completion/${encodeURIComponent(requestId)}`, {
+    headers: { Authorization: `Bearer ${apiKey() || "stand-in"}` },
+    signal: AbortSignal.timeout(DEFERRED_POLL_BUDGET_MS),
+  });
+  if (response.status === 202) return { ready: false };
+  if (!response.ok) {
+    await response.text();
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as { choices?: { message?: { content?: string | null } }[] };
+  const parsed = parseJson(payload.choices?.[0]?.message?.content ?? "");
+  const rotate = parsed.rotateNeeded === 90 || parsed.rotateNeeded === 180 || parsed.rotateNeeded === 270 ? parsed.rotateNeeded : 0;
+  return { ready: true, orient: { rotateNeeded: rotate, spread: parsed.spread === true } };
 }
 
 export function fallbackAfterTimeout(effort: string, fallback: string | null): { effort: string; fallback: string } | null {
@@ -558,12 +640,15 @@ function normalizeVaccine(raw: unknown): PageRead["pets"][number]["rabies"][numb
   const row = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   return {
     disease: str(row.disease),
+    table: typeof row.table === "string" ? row.table : "rabies",
+    row: typeof row.row === "number" ? row.row : undefined,
     dateGiven: str(row.dateGiven),
     validUntil: str(row.validUntil),
     vaccineName: str(row.vaccineName),
     manufacturer: str(row.manufacturer),
     batch: str(row.batch),
     confidence: conf(row.confidence),
+    cells: row.cells && typeof row.cells === "object" ? row.cells as PageRead["pets"][number]["rabies"][number]["cells"] : undefined,
   };
 }
 
@@ -572,10 +657,13 @@ function normalizeParasite(raw: unknown): PageRead["pets"][number]["parasites"][
   const kind = row.kind === "internal" || row.kind === "external" ? row.kind : "unknown";
   return {
     kind,
+    table: typeof row.table === "string" ? row.table : "parasites",
+    row: typeof row.row === "number" ? row.row : undefined,
     date: str(row.date),
     product: str(row.product),
     manufacturer: str(row.manufacturer),
     confidence: conf(row.confidence),
+    cells: row.cells && typeof row.cells === "object" ? row.cells as PageRead["pets"][number]["parasites"][number]["cells"] : undefined,
   };
 }
 
