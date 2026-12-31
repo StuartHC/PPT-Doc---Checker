@@ -42,7 +42,7 @@ test("dates and names that match after normalising are not eye items", () => {
 
 test("a batch that looks like a date is not compared as a mismatch", () => {
   const documents = cleanSet();
-  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("12/2027", "passport", "medium");
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("12L2027", "passport", "medium");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem"), false);
   const batchItems = result.findings.filter((item) => item.field === "rabies batch");
@@ -129,6 +129,23 @@ test("a parasite product one or two letters off is a warning when the date and m
   documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].manufacturer = S("Maker", "cvs");
   const result = compareShipment({ destination: "AE", documents });
   const item = result.findings.find((finding) => finding.field === "internal parasite product");
+  assert.equal(item?.severity, "warning");
+});
+
+test("parasite products that match after normalising are not eye items", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].parasites[0].product = S("Prazovet 12.5/125 mg (Maker); praziquantel", "export_certificate");
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("PRAZOVET 12,5/125MG (praziquantel)", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "internal parasite product"), false);
+});
+
+test("a one-letter parasite brand difference with the same strength is a warning", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].parasites[1].product = S("Refopet 25-40 kg", "export_certificate");
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[1].product = S("NEFOPET 25-40KG", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "external parasite product");
   assert.equal(item?.severity, "warning");
 });
 
@@ -272,6 +289,60 @@ test("a grouped microchip value does not repeat the paper label", () => {
 
 test("the certificate owner name drops a country suffix", () => {
   assert.deepEqual(ownerNames("Alex Rivera | UNITED ARAB EMIRATES (THE)"), ["Alex Rivera"]);
+});
+
+test("owner warnings capitalise the paper label", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.owner = S("Alex Rivera | Sam Cole", "passport");
+  documents.find((item) => item.role === "export_certificate")!.consignee = S("Jordan Blake", "export_certificate");
+  documents.find((item) => item.role === "awb")!.consignee = S("Jordan Blake", "awb");
+  documents.find((item) => item.role === "cvs")!.owner = S("Jordan Blake", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const owner = result.findings.find((item) => item.field === "owner");
+  assert.match(owner?.messageEn ?? "", /Passport:/);
+  assert.equal(/passport:/.test(owner?.messageEn ?? ""), false);
+});
+
+test("two parasite products on the same date both stay in the readings", () => {
+  const extraction = extractionFromPages("passport", "passport", "passport.jpg", [{
+    pageNumber: 2,
+    pageId: "p2",
+    documentId: "passport",
+    readable: true,
+    orientation: "upright",
+    docKind: "passport",
+    historical: false,
+    certificateNumber: null,
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: null,
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    notes: null,
+    fieldConfidence: {},
+    pets: [{
+      name: null, microchip: null, species: null, breed: null, sex: null, dateOfBirth: null, colour: null,
+      rabies: [],
+      otherVaccines: [
+        { disease: "kennel cough", dateGiven: "02/12/2026", validUntil: "02/12/2027", vaccineName: "Nobivac KC", manufacturer: "MSD", batch: "KC-1", confidence: "high" },
+      ],
+      parasites: [
+        { kind: "internal", date: "10/12/2026", product: "Prazovet", manufacturer: "Maker", confidence: "high" },
+        { kind: "internal", date: "10/12/2026", product: "Vermex", manufacturer: "Maker", confidence: "high" },
+      ],
+    }],
+  }]);
+  assert.equal(extraction.pets.length, 1);
+  assert.equal(extraction.pets[0]?.otherVaccines.length, 1);
+  assert.equal(extraction.pets[0]?.parasites.length, 2);
 });
 
 test("a close product spelling with the same date is one warning", () => {

@@ -15,7 +15,7 @@ Rules:
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.
-- For critical fields, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1. The box must use this image as it was sent, even if the text is sideways.
+- For every vaccine and parasite field you return, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1. The box must use this image as it was sent, even if the text is sideways. Name the boxes exactly: microchip, rabies date, rabies vaccine, rabies batch, rabies manufacturer, and for each other vaccine and parasite row use internal parasite product, internal parasite date, external parasite product, external parasite date, or the disease name plus batch. Include the row label or column header in the box when the field alone would be unclear.
 - Set rotateNeeded to 0, 90, 180 or 270: the clockwise turn that would make the text upright. Set spread true only if this image shows two facing pages side by side.
 Return JSON only.`;
 

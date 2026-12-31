@@ -46,9 +46,26 @@ function parasiteKey(row: PageParasite, index: number): string {
   return `${row.kind || "unknown"}:${row.date || ""}:${row.row ?? index + 1}`;
 }
 
+function sameVaccineRead(left: PageVaccine, right: PageVaccine): boolean {
+  if (vaccineDisease(left) !== vaccineDisease(right)) return false;
+  if (left.dateGiven && right.dateGiven && !sameDay(left.dateGiven, right.dateGiven)) return false;
+  if (left.row && right.row && left.row === right.row) return true;
+  const leftBatch = (left.batch || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const rightBatch = (right.batch || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (leftBatch && rightBatch) return leftBatch === rightBatch;
+  if ((left.vaccineName || "") && (right.vaccineName || "") && left.vaccineName !== right.vaccineName) return false;
+  return Boolean(left.dateGiven && right.dateGiven);
+}
+
+function sameParasiteRow(left: PageParasite, right: PageParasite): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.date && right.date && !sameDay(left.date, right.date)) return false;
+  if ((left.product || "") && (right.product || "") && left.product !== right.product) return false;
+  return Boolean(left.date || right.date || left.product || right.product);
+}
+
 function matchParasite(rows: PageParasite[], target: PageParasite): PageParasite | null {
-  if (!target.date) return null;
-  return rows.find((row) => row.kind === target.kind && sameDay(row.date, target.date)) ?? null;
+  return rows.find((row) => sameParasiteRow(row, target)) ?? null;
 }
 
 function vaccineDisease(row: PageVaccine): string {
@@ -197,7 +214,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
     const seen = new Set<string>();
     const remember = (row: PageVaccine, index: number) => `${vaccineDisease(row)}|${row.dateGiven || ""}|${row.batch || ""}|${index}`;
     first[source].forEach((row, index) => {
-      const matched = pets.map((item) => item[source].find((candidate) => vaccineDisease(candidate) === vaccineDisease(row) && sameDay(candidate.dateGiven, row.dateGiven)) ?? null).filter((item): item is PageVaccine => Boolean(item));
+      const matched = pets.map((item) => item[source].find((candidate) => sameVaccineRead(candidate, row)) ?? null).filter((item): item is PageVaccine => Boolean(item));
       const next = reconcileVaccine(matched.length ? matched : [row]);
       if ((next.vaccineName || "").includes("/")) next.confidence = "low";
       kept.push(next);
@@ -205,7 +222,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
     });
     pets.slice(1).forEach((item) => {
       item[source].forEach((row, index) => {
-        if (kept.some((existing) => vaccineDisease(existing) === vaccineDisease(row) && sameDay(existing.dateGiven, row.dateGiven))) return;
+        if (kept.some((existing) => sameVaccineRead(existing, row))) return;
         const keptRow = reconcileVaccine([row]);
         keptRow.confidence = "low";
         kept.push(keptRow);
@@ -223,7 +240,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
   });
   pets.slice(1).forEach((item) => {
     item.parasites.forEach((row) => {
-      if (row.date && keptParasites.some((existing) => existing.kind === row.kind && sameDay(existing.date, row.date) && (existing.product || "") === (row.product || ""))) return;
+      if (keptParasites.some((existing) => sameParasiteRow(existing, row))) return;
       const kept = reconcileParasite([row]);
       kept.confidence = "low";
       keptParasites.push(kept);
@@ -256,7 +273,13 @@ export function reconcileFullReads(reads: PageRead[]): PageRead {
     base[key] = picked.value;
     base.fieldConfidence[key] = picked.confidence;
   }
-  base.regions = usable.find((page) => page.regions?.length)?.regions ?? base.regions;
+  const regions = new Map<string, NonNullable<PageRead["regions"]>[number]>();
+  for (const page of usable) {
+    for (const region of page.regions ?? []) {
+      if (!regions.has(region.field)) regions.set(region.field, region);
+    }
+  }
+  base.regions = [...regions.values()];
   return sanitizePage(base);
 }
 

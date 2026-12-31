@@ -253,11 +253,34 @@ export function sameText(a: string | null | undefined, b: string | null | undefi
   return clean(a) === clean(b);
 }
 
+function looksLikeDateText(text: string): boolean {
+  if (parseDate(text)) return true;
+  return /^(0?[1-9]|1[0-2])[\/.\-](\d{2}|\d{4})$/.test(text) || /^([A-Za-z]{3,12})[\/.\-\s]+(\d{2}|\d{4})$/.test(text);
+}
+
 export function batchLooksLikeDate(value: string | null | undefined): boolean {
   if (!value) return false;
   const text = value.trim();
-  if (parseDate(text)) return true;
-  return /^(0?[1-9]|1[0-2])[\/.\-](\d{2}|\d{4})$/.test(text) || /^([A-Za-z]{3,12})[\/.\-\s]+(\d{2}|\d{4})$/.test(text);
+  if (looksLikeDateText(text)) return true;
+  const asSeparator = text.replace(/[LlI|]/g, "/").replace(/\/+/g, "/");
+  const asDigits = text.replace(/[LlI|]/g, "1").replace(/[Oo]/g, "0");
+  const mixed = text.replace(/[LlI|]/g, "/").replace(/[Oo]/g, "0").replace(/\/+/g, "/");
+  return looksLikeDateText(asSeparator) || looksLikeDateText(asDigits) || looksLikeDateText(mixed);
+}
+
+export function parasiteProductKey(value: string): { brand: string; strength: string } {
+  const withoutNotes = value
+    .split(";")[0]
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|mcg|g|ml|kg|%)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const strength = [...value.replace(/,/g, ".").matchAll(/(\d+(?:\.\d+)?)\s*(?:\/|-)\s*(\d+(?:\.\d+)?)/g)]
+    .map((match) => `${match[1]}/${match[2]}`)
+    .join("|")
+    || [...value.replace(/,/g, ".").matchAll(/(\d+(?:\.\d+)?)/g)].map((match) => match[1]).join("|");
+  const brand = fold(withoutNotes).replace(/[^a-z]/g, "");
+  return { brand, strength };
 }
 
 export function similarText(a: string, b: string): boolean {

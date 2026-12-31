@@ -1,6 +1,6 @@
 import { requireViewer } from "@/lib/auth";
 import { displayTurn, pickCloseupRegion } from "@/lib/closeup";
-import { cropEnlarge, rotateJpeg } from "@/lib/pages";
+import { renderCloseup } from "@/lib/pages";
 import { getCheck, getPageImage, listPages } from "@/lib/store";
 import type { PageRead } from "@/lib/types";
 
@@ -23,11 +23,8 @@ export async function GET(
   const page = pages.find((item) => item.id === pageId);
   const read = page?.extraction_json as PageRead | null;
   const region = pickCloseupRegion(read?.regions, field);
-  const cropped = region
-    ? await cropEnlarge(image, region)
-    : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
   const turn = displayTurn(page?.read_rotation, read);
-  const shown = turn ? await rotateJpeg(cropped, turn) : cropped;
+  const shown = await renderCloseup(image, region, turn);
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });

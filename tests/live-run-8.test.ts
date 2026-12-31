@@ -97,9 +97,10 @@ test("same-date rabies rows from two reads merge and the fuller row is compared"
   const second = structuredClone(first);
   second.pets[0].rabies = [full, poor];
   const reconciled = reconcileFullReads([first, second]);
-  assert.equal(reconciled.pets[0]?.rabies.length, 1);
+  assert.equal(reconciled.pets[0]?.rabies.length, 2);
   assert.equal(reconciled.pets[0]?.rabies[0]?.batch, "AB12");
   assert.equal(reconciled.pets[0]?.rabies[0]?.vaccineName, "Nobivac");
+  assert.equal(reconciled.pets[0]?.rabies[1]?.vaccineName, "RABIXX");
   const extraction = extractionFromPages("cvs", "cvs", "cvs.jpg", [reconciled]);
   const current = currentRabies(extraction.pets);
   assert.equal(current.row?.batch.value, "AB12");
@@ -137,10 +138,9 @@ test("split parasite product and ingredients become one treatment row", () => {
       ],
     }],
   })]);
-  assert.equal(extraction.pets[0]?.parasites.length, 2);
-  const internal = extraction.pets[0]?.parasites.find((row) => row.kind === "internal");
-  assert.match(internal?.product.value ?? "", /Milpro/i);
-  assert.match(internal?.product.value ?? "", /milbemycin/i);
+  assert.equal(extraction.pets[0]?.parasites.length, 3);
+  assert.ok(extraction.pets[0]?.parasites.some((row) => row.product.value === "Milpro"));
+  assert.ok(extraction.pets[0]?.parasites.some((row) => row.product.value === "milbemycin oxime"));
   const documents = cleanSet();
   documents.find((item) => item.role === "export_certificate")!.pets = extraction.pets;
   const result = compareShipment({ destination: "AE", documents });

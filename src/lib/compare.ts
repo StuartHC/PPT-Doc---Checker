@@ -8,6 +8,7 @@ import {
   fold,
   nameTokens,
   namesClearlyDiffer,
+  parasiteProductKey,
   normalizeAwb,
   normalizeBatch,
   normalizeChip,
@@ -760,7 +761,9 @@ function compareRabiesPapers(findings: Finding[], label: string, passportPet: Pe
   const passportRabies = passportPet ? latestRabies([passportPet]) : null;
   const cvsRabies = cvsPet ? latestRabies([cvsPet]) : null;
   if (!passportRabies || !cvsRabies) return;
-  if (!batchLooksLikeDate(passportRabies.batch.value) && !batchLooksLikeDate(cvsRabies.batch.value)) {
+  const dateShaped = batchLooksLikeDate(passportRabies.batch.value) || batchLooksLikeDate(cvsRabies.batch.value);
+  const alreadyNoted = findings.some((item) => item.petLabel === label && item.field === "rabies batch" && /sticker code/.test(item.messageEn));
+  if (!dateShaped && !alreadyNoted) {
     compareSeenPair(findings, label, "rabies batch", passportRabies.batch, cvsRabies.batch, "passport", "CVS", (value) => normalizeBatch(value) ?? "");
   }
   if (parseDate(passportRabies.dateGiven.value) && parseDate(cvsRabies.dateGiven.value) && parseDate(passportRabies.dateGiven.value) !== parseDate(cvsRabies.dateGiven.value)) {
@@ -953,10 +956,12 @@ function compareParasites(
           messageEs: `${label}: la fecha del tratamiento ${kind === "internal" ? "interno" : "externo"} no coincide con el CVS.`,
         }));
       }
-      if (exportRow.product.value && cvsRow.product.value && !sameText(exportRow.product.value, cvsRow.product.value)) {
-        const closeName = levenshtein(fold(exportRow.product.value).replace(/ /g, ""), fold(cvsRow.product.value).replace(/ /g, "")) <= 2;
+      if (exportRow.product.value && cvsRow.product.value && !sameParasiteProduct(exportRow.product.value, cvsRow.product.value)) {
+        const left = parasiteProductKey(exportRow.product.value);
+        const right = parasiteProductKey(cvsRow.product.value);
+        const closeName = Boolean(left.brand && right.brand && levenshtein(left.brand, right.brand) <= 2 && left.strength === right.strength);
         const makerSame = !exportRow.manufacturer.value || !cvsRow.manufacturer.value || sameText(exportRow.manufacturer.value, cvsRow.manufacturer.value);
-        const strengthDiffers = strengthKey(exportRow.product.value) !== strengthKey(cvsRow.product.value) && Boolean(strengthKey(exportRow.product.value) || strengthKey(cvsRow.product.value));
+        const strengthDiffers = Boolean(left.strength && right.strength && left.strength !== right.strength);
         const severity = strengthDiffers ? "check" : closeName && makerSame && cvsDate === exportDate ? "warning" : differenceSeverity(exportRow.product, cvsRow.product);
         findings.push(finding({
           severity,
@@ -1001,10 +1006,6 @@ function compareParasites(
       }));
     }
   }
-}
-
-function strengthKey(value: string): string {
-  return [...value.matchAll(/(\d+(?:[.,]\d+)?)\s*(mg|mcg|g|ml|%)/gi)].map((match) => `${match[1]}${match[2].toLowerCase()}`).join("|");
 }
 
 function compareParasitesLoose(
@@ -1186,6 +1187,7 @@ function compareDateField(
 }
 
 function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earlier: Seen, source = "passport or CVS") {
+  if (findings.some((item) => item.petLabel === label && item.field === "rabies batch" && /sticker code/.test(item.messageEn))) return;
   if (batchLooksLikeDate(earlier.value) || batchLooksLikeDate(exportSeen.value)) {
     findings.push(finding({
       severity: "check",
@@ -1383,11 +1385,11 @@ function compareOwners(findings: Finding[], exportSeen: Seen, sources: { seen: S
     const relation = ownerRelation(exportSeen.value ?? "", source.seen.value ?? "");
     if (relation === "same") continue;
     if (relation === "contained" || relation === "close") {
-      notes.push(`${source.source}: ${earlierName}`);
+      notes.push(`${paperLabel(source.source)}: ${earlierName}`);
       if (severity !== "check") severity = "warning";
       continue;
     }
-    notes.push(`${source.source}: ${earlierName}`);
+    notes.push(`${paperLabel(source.source)}: ${earlierName}`);
     severity = "check";
   }
   if (!severity) return;
@@ -1532,7 +1534,9 @@ function accepted(seenValue: Seen | undefined): boolean {
 
 function pickParasite(rows: ParasiteRow[], kind: "internal" | "external"): ParasiteRow | null {
   const matched = rows.filter((row) => row.kind === kind);
-  if (matched.length) return matched[matched.length - 1];
+  const named = matched.filter((row) => row.manufacturer.value || row.product.confidence === "high" || row.product.confidence === "medium");
+  const pool = named.length ? named : matched;
+  if (pool.length) return pool[pool.length - 1];
   return null;
 }
 
@@ -1812,10 +1816,26 @@ function missingValue(findings: Finding[], en: string, es: string, exportSeen: S
   }));
 }
 
+function paperLabel(source: string): string {
+  if (source === "passport") return "Passport";
+  if (source === "import permit") return "Import permit";
+  if (source === "export certificate") return "Export certificate";
+  return source;
+}
+
+function sameParasiteProduct(left: string, right: string): boolean {
+  const a = parasiteProductKey(left);
+  const b = parasiteProductKey(right);
+  return Boolean(a.brand && a.brand === b.brand && a.strength === b.strength);
+}
+
 function sentence(value: string): string {
   const text = value.trim();
   if (!text) return text;
-  const capped = text[0].toUpperCase() + text.slice(1);
+  const capped = (text[0].toUpperCase() + text.slice(1))
+    .replace(/\bpassport:/g, "Passport:")
+    .replace(/\bimport permit:/g, "Import permit:")
+    .replace(/\bexport certificate:/g, "Export certificate:");
   return capped.replace(/:\s+([a-záéíóúñ])/g, (_match, letter: string) => `: ${letter.toUpperCase()}`);
 }
 

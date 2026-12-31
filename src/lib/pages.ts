@@ -168,11 +168,28 @@ export async function cropEnlarge(
   const top = Math.round(y * height);
   const cropWidth = Math.max(1, Math.min(width - left, Math.round(w * width)));
   const cropHeight = Math.max(1, Math.min(height - top, Math.round(h * height)));
-  return sharp(jpeg)
+  const cropped = await sharp(jpeg)
     .extract({ left, top, width: cropWidth, height: cropHeight })
+    .jpeg({ quality: 88 })
+    .toBuffer();
+  if (!box || (box.w >= 0.98 && box.h >= 0.98)) {
+    return sharp(cropped).resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false }).jpeg({ quality: 88 }).toBuffer();
+  }
+  const markLeft = Math.max(0, Math.round(box.x * width) - left);
+  const markTop = Math.max(0, Math.round(box.y * height) - top);
+  const markWidth = Math.max(2, Math.min(cropWidth - markLeft, Math.round(box.w * width)));
+  const markHeight = Math.max(2, Math.min(cropHeight - markTop, Math.round(box.h * height)));
+  const highlight = Buffer.from(`<svg width="${cropWidth}" height="${cropHeight}"><rect x="${markLeft}" y="${markTop}" width="${markWidth}" height="${markHeight}" fill="none" stroke="#d21f1f" stroke-width="4"/></svg>`);
+  return sharp(cropped)
+    .composite([{ input: highlight, left: 0, top: 0 }])
     .resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false })
     .jpeg({ quality: 88 })
     .toBuffer();
+}
+
+export async function renderCloseup(jpeg: Buffer, box: { x: number; y: number; w: number; h: number } | null, turn: 0 | 90 | 180 | 270): Promise<Buffer> {
+  const cropped = await cropEnlarge(jpeg, box ?? { x: 0, y: 0, w: 1, h: 1 });
+  return turn ? rotateJpeg(cropped, turn) : cropped;
 }
 
 export function defaultCriticalBoxes(): { field: string; x: number; y: number; w: number; h: number }[] {

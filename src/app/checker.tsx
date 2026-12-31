@@ -850,7 +850,7 @@ function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
     add(`pets.${index}.dateOfBirth`, `${prefix}${fieldLabel("date of birth", lang)}`, pet.dateOfBirth);
     const seenRabies = new Set<string>();
     pet.rabies.forEach((row, rabiesIndex) => {
-      const key = [row.dateGiven.value, row.validUntil.value, row.vaccineName.value, row.manufacturer.value, row.batch.value].join("|");
+      const key = [row.dateGiven.value, row.validUntil.value, row.vaccineName.value, row.manufacturer.value, (row.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "")].join("|");
       if (seenRabies.has(key)) return;
       seenRabies.add(key);
       add(`pets.${index}.rabies.${rabiesIndex}.dateGiven`, `${prefix}${fieldLabel("rabies date", lang)}`, row.dateGiven);
@@ -862,7 +862,7 @@ function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
     });
     const seenVaccines = new Set<string>();
     pet.otherVaccines.forEach((row, vaccineIndex) => {
-      const key = [row.disease, row.dateGiven.value, row.vaccineName.value, row.batch.value].join("|");
+      const key = [row.disease, row.dateGiven.value, row.vaccineName.value, (row.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "")].join("|");
       if (seenVaccines.has(key)) return;
       seenVaccines.add(key);
       add(`pets.${index}.otherVaccines.${vaccineIndex}.vaccineName`, `${prefix}${row.disease || "vaccine"}`, row.vaccineName);

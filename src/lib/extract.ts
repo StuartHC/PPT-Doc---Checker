@@ -283,17 +283,13 @@ function batchKey(value: string | null | undefined): string {
   return (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
 }
 
-function sameSeen(left: Seen, right: Seen): boolean {
-  return (left.value ?? "") === (right.value ?? "") && left.confidence === right.confidence;
-}
-
-function identicalVaccine(left: VaccineRow, right: VaccineRow): boolean {
+function sameVaccineValues(left: VaccineRow, right: VaccineRow): boolean {
   return (left.disease ?? "") === (right.disease ?? "")
-    && sameSeen(left.dateGiven, right.dateGiven)
-    && sameSeen(left.validUntil, right.validUntil)
-    && sameSeen(left.vaccineName, right.vaccineName)
-    && sameSeen(left.manufacturer, right.manufacturer)
-    && sameSeen(left.batch, right.batch);
+    && (left.dateGiven.value ?? "") === (right.dateGiven.value ?? "")
+    && (left.validUntil.value ?? "") === (right.validUntil.value ?? "")
+    && (left.vaccineName.value ?? "") === (right.vaccineName.value ?? "")
+    && (left.manufacturer.value ?? "") === (right.manufacturer.value ?? "")
+    && (left.batch.value ?? "") === (right.batch.value ?? "");
 }
 
 function punctuationBatchTwin(left: VaccineRow, right: VaccineRow): boolean {
@@ -312,7 +308,7 @@ export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
   for (const row of rows) {
     const empty = !row.dateGiven.value && !row.batch.value && !row.vaccineName.value && !row.manufacturer.value && !row.validUntil.value;
     if (empty && out.some((item) => item.dateGiven.value || item.batch.value || item.vaccineName.value)) continue;
-    if (out.some((item) => identicalVaccine(item, row) || punctuationBatchTwin(item, row))) continue;
+    if (out.some((item) => sameVaccineValues(item, row) || punctuationBatchTwin(item, row))) continue;
     out.push(row);
   }
   return out;
@@ -323,17 +319,8 @@ function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
   for (const row of rows) {
     const empty = !row.date.value && !row.product.value && !row.manufacturer.value;
     if (empty && out.some((item) => item.kind === row.kind && (item.date.value || item.product.value))) continue;
-    const duplicate = out.some((item) => item.kind === row.kind && sameSeen(item.date, row.date) && sameSeen(item.product, row.product) && sameSeen(item.manufacturer, row.manufacturer));
+    const duplicate = out.some((item) => item.kind === row.kind && (item.date.value ?? "") === (row.date.value ?? "") && (item.product.value ?? "") === (row.product.value ?? "") && (item.manufacturer.value ?? "") === (row.manufacturer.value ?? ""));
     if (duplicate) continue;
-    const sameDate = parseDate(row.date.value);
-    const split = sameDate ? out.find((item) => item.kind === row.kind && parseDate(item.date.value) === sameDate && ((!item.manufacturer.value && row.manufacturer.value) || (item.manufacturer.value && !row.manufacturer.value))) : undefined;
-    if (split && row.product.value && split.product.value && row.product.value !== split.product.value) {
-      const productFirst = split.manufacturer.value ? split : row;
-      const ingredient = productFirst === split ? row : split;
-      split.product = { ...productFirst.product, value: `${productFirst.product.value} / ${ingredient.product.value}` };
-      if (!split.manufacturer.value && row.manufacturer.value) split.manufacturer = row.manufacturer;
-      continue;
-    }
     out.push({ ...row });
   }
   return out;
@@ -347,7 +334,7 @@ function better(a: Seen, b: Seen): Seen {
 }
 
 function hasPetSignal(pet: PetFields): boolean {
-  return Boolean(pet.microchip.value || pet.name.value || pet.breed.value || pet.rabies.length || pet.species.value);
+  return Boolean(pet.microchip.value || pet.name.value || pet.breed.value || pet.rabies.length || pet.otherVaccines.length || pet.parasites.length || pet.species.value);
 }
 
 function pick(
