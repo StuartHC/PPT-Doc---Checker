@@ -482,10 +482,11 @@ async function startFullRead(page: ReadPage, phase: "first" | "second" | "third"
   }
   const effort = page.read_effort || (needsDoubleRead(page.role) ? "medium" : "low");
   const status = phase === "first" ? "reading" : phase;
+  const rotation = phase === "third" && (page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270) ? page.read_rotation : 0;
   if (page.spread) {
     const halves = await splitSpread(upright);
-    const left = await startDeferredRead({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort });
-    const right = await startDeferredRead({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort });
+    const left = await startDeferredRead({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
+    const right = await startDeferredRead({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
     await bumpCalls(page, 2);
     await sql(
       `update pages set read_status = $2, read_phase = $3, deferred_id = $4, deferred_id_b = $5, split_top_json = null,
@@ -503,6 +504,7 @@ async function startFullRead(page: ReadPage, phase: "first" | "second" | "third"
     roleHint: page.role,
     filename: page.filename,
     effort,
+    rotation,
   });
   await bumpCalls(page, 1);
   await sql(
@@ -600,6 +602,15 @@ async function pollOne(page: ReadPage) {
     }
     if (phase === "second") {
       const first = page.first_json ?? merged;
+      const turn = rotationVote(first, merged);
+      if (turn && await canCall(page, page.spread ? 2 : 1)) {
+        await sql(
+          `update pages set second_json = $2::jsonb, read_status = 'pending', read_phase = 'third', read_rotation = $3,
+                  deferred_id = null, deferred_id_b = null, split_top_json = null where id = $1`,
+          [page.id, JSON.stringify(merged), turn],
+        );
+        return;
+      }
       if (!readsDisagree(first, merged)) {
         await saveRead(page, reconcileFullReads([first, merged]), started, polled.promptTokens, polled.completionTokens);
         return;
@@ -640,10 +651,19 @@ async function restartOrFail(page: ReadPage) {
   );
 }
 
+function rotationVote(first: PageRead, second: PageRead): 0 | 90 | 180 | 270 {
+  const left = first.rotateNeeded ?? 0;
+  const right = second.rotateNeeded ?? 0;
+  if (left === 90 || left === 180 || left === 270) return left;
+  if (right === 90 || right === 180 || right === 270) return right;
+  return 0;
+}
+
 function displayRotation(reads: (PageRead | null)[]): number {
   const values = reads.filter((item): item is PageRead => Boolean(item)).map((item) => item.rotateNeeded ?? 0);
   if (!values.length) return 0;
-  return values.every((value) => value === values[0]) ? values[0] : 0;
+  if (values.every((value) => value === values[0])) return values[0];
+  return values.find((value) => value !== 0) ?? 0;
 }
 
 async function saveRead(page: ReadPage, read: PageRead, started: number, promptTokens: number | null, completionTokens: number | null) {

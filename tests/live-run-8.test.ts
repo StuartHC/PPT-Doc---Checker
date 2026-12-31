@@ -106,15 +106,15 @@ test("same-date rabies rows from two reads merge and the fuller row is compared"
   assert.equal(current.row?.vaccineName.value, "Nobivac");
 });
 
-test("two agreeing reads of a matching batch and vaccine are accepted", () => {
+test("two agreeing low passport reads of a matching batch still need a look", () => {
   const documents = cleanSet();
   const passport = documents.find((item) => item.role === "passport")!;
   passport.pets[0].rabies[0].batch = { ...S("AB12", "passport", "low"), agreed: true, reads: ["AB12", "AB12"] };
   passport.pets[0].rabies[0].vaccineName = { ...S("Nobivac", "passport", "low"), agreed: true, reads: ["Nobivac", "nobivac"] };
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies[0].vaccineName = S("NOBIVAC", "export_certificate");
   const result = compareShipment({ destination: "AE", documents });
-  assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource === "passport"), false);
-  assert.equal(result.findings.some((item) => item.field === "rabies vaccine"), false);
+  assert.notEqual(result.outcome, "all_good");
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "check"));
 });
 
 test("a single low-confidence matching batch is still check by eye", () => {
