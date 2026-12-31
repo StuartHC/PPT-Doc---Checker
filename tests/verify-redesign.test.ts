@@ -155,7 +155,7 @@ test("a first name match with a missing surname is a warning that names both", (
   documents.find((item) => item.role === "export_certificate")!.consignee = S("Alex Rivera", "export_certificate");
   documents.find((item) => item.role === "passport")!.owner = S("Alex / Sam Rivera", "passport");
   const result = compareShipment({ destination: "AE", documents });
-  const owner = result.findings.find((item) => item.field === "owner" && item.earlierSource === "passport");
+  const owner = result.findings.find((item) => item.field === "owner" && item.earlierSource?.includes("passport"));
   assert.equal(owner?.severity, "warning");
   assert.match(owner?.messageEn ?? "", /Alex/);
 });

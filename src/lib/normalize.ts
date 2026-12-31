@@ -236,6 +236,25 @@ export function levenshtein(a: string, b: string): number {
   return grid[a.length][b.length];
 }
 
+export function sameDate(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = parseDate(a);
+  const right = parseDate(b);
+  return Boolean(left && right && left === right);
+}
+
+export function sameText(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const clean = (value: string) => fold(value.replace(/[®™©]/g, ""));
+  return clean(a) === clean(b);
+}
+
+export function batchLooksLikeDate(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const text = value.trim();
+  if (parseDate(text)) return true;
+  return /^(0?[1-9]|1[0-2])[\/.\-](\d{2}|\d{4})$/.test(text) || /^([A-Za-z]{3,12})[\/.\-\s]+(\d{2}|\d{4})$/.test(text);
+}
+
 export function similarText(a: string, b: string): boolean {
   const left = fold(a);
   const right = fold(b);

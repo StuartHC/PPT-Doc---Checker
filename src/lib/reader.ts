@@ -11,7 +11,7 @@ Rules:
 - List every character you find ambiguous, with the field name.
 - The page may be photographed sideways or upside down. Read the text in the orientation it was written.
 - A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Return vaccine and parasite tables as rows in page order, with the table name and the row number starting at 1. Do not reorder rows.
-- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
+- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. The batch or lot is the code printed on the sticker, never the expiry date or expiry month. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.

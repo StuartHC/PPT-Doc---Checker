@@ -14,6 +14,9 @@ import {
   ownerNameOnly,
   ownerNames,
   parseDate,
+  sameDate,
+  sameText,
+  batchLooksLikeDate,
   sexGroup,
   levenshtein,
   similarText,
@@ -211,7 +214,7 @@ function compareShipmentFields(
     compareExact(findings, "AWB number", "número de AWB", exportDoc.awbNumber, awbDoc.awbNumber, normalizeAwb, true);
     const awbDate = workedAwbDate(awbDoc);
     compareDateField(findings, "Shipment", "departure date", "fecha de salida", exportDoc.departureDate, awbDate, true);
-    if (awbDate.workedOut && awbDate.value && !findings.some((item) => item.field === "departure date" && item.severity === "warning")) {
+    if (awbDate.workedOut && awbDate.value && !sameDate(exportDoc.departureDate.value, awbDate.value) && !findings.some((item) => item.field === "departure date" && item.severity === "warning")) {
       findings.push(finding({
         severity: "warning",
         field: "departure date",
@@ -234,9 +237,7 @@ function compareShipmentFields(
   if (cvsDoc?.owner.value) ownerSources.push({ seen: cvsDoc.owner, source: "CVS" });
   else if (cvsDoc?.consignee.value) ownerSources.push({ seen: cvsDoc.consignee, source: "CVS" });
   if (passportDoc?.owner.value) ownerSources.push({ seen: passportDoc.owner, source: "passport" });
-  for (const source of ownerSources) {
-    compareOwner(findings, exportDoc.consignee.value ? exportDoc.consignee : exportDoc.owner, source.seen, source.source);
-  }
+  compareOwners(findings, exportDoc.consignee.value ? exportDoc.consignee : exportDoc.owner, ownerSources);
 
   if (uae && permitDoc) {
     const arrival = firstDate(permitDoc.arrivalDate, awbDoc?.arrivalDate, exportDoc.arrivalDate, exportDoc.departureDate, awbDoc?.departureDate);
@@ -459,7 +460,8 @@ function compareChipAgainst(
   const exportDigits = normalizeChip(exportChip.value);
   const earlierDigits = normalizeChip(earlier.value);
   const short = !exportDigits || exportDigits.length !== 15 || !earlierDigits || earlierDigits.length !== 15;
-  if (exportDigits === earlierDigits && !short && accepted(earlier)) return;
+  if (exportDigits && exportDigits === earlierDigits && !short) return;
+  const oneDigit = Boolean(exportDigits && earlierDigits && levenshtein(exportDigits, earlierDigits) === 1);
   const severity = !accepted(earlier) || differenceSeverity(exportChip, earlier) === "check" ? "check" : "problem";
   const digitNote = short ? " The number is not 15 digits." : "";
   const digitNoteEs = short ? " El número no tiene 15 dígitos." : "";
@@ -471,7 +473,9 @@ function compareChipAgainst(
     earlierValue: earlier.value,
     earlierSource: source,
     messageEn: severity === "check"
-      ? `${label}: Check this by eye. The microchip on the certificate and the ${source} do not agree.${digitNote}`
+      ? oneDigit && source === "CVS"
+        ? `${label}: Check this by eye. The CVS handwriting reads one digit differently.`
+        : `${label}: Check this by eye. The microchip on the certificate and the ${source} do not agree.${digitNote}`
       : `${label}: the microchip does not match the ${source}.${digitNote}`,
     messageEs: severity === "check"
       ? `${label}: Revíselo a ojo. El microchip del certificado y de ${source} no coincide.${digitNoteEs}`
@@ -1073,6 +1077,7 @@ function compareDateField(
   source?: string,
 ) {
   const paper = source || (earlier ? sourceLabel(earlier) : "earlier papers");
+  if (sameDate(exportSeen.value, earlier?.value)) return;
   if (!exportSeen.value || !confident(exportSeen.confidence)) {
     if (required) findings.push(unreadableField(label, en, es, exportSeen));
     return;
@@ -1173,6 +1178,22 @@ function compareDateField(
 }
 
 function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earlier: Seen, source = "passport or CVS") {
+  if (batchLooksLikeDate(earlier.value) || batchLooksLikeDate(exportSeen.value)) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies batch",
+      petLabel: label,
+      certificateValue: batchLooksLikeDate(exportSeen.value) ? null : exportSeen.value,
+      earlierValue: batchLooksLikeDate(earlier.value) ? null : earlier.value,
+      earlierSource: source,
+      messageEn: `${label}: Check this by eye. The rabies batch on the ${source} was read as a date, not as the sticker code.`,
+      messageEs: `${label}: Revíselo a ojo. El lote de rabia en ${source} se leyó como una fecha, no como el código de la pegatina.`,
+      pageId: exportSeen.pageId,
+      earlierPageId: earlier.pageId,
+    }));
+    return;
+  }
+  if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) return;
   if (!exportSeen.value || !confident(exportSeen.confidence)) {
     findings.push(unreadableField(label, "rabies batch", "lote de rabia", exportSeen));
     return;
@@ -1257,7 +1278,8 @@ function compareProduct(
   earlier: Seen,
   source = "earlier papers",
 ) {
-  const same = Boolean(exportSeen.value && earlier.value && fold(exportSeen.value) === fold(earlier.value));
+  const same = sameText(exportSeen.value, earlier.value);
+  if (same) return;
   if (same && accepted(exportSeen) && accepted(earlier)) return;
   if (same) {
     findings.push(finding({
@@ -1341,6 +1363,51 @@ function compareAirport(
       messageEs: `${es} no coincide.`,
     }));
   }
+}
+
+function compareOwners(findings: Finding[], exportSeen: Seen, sources: { seen: Seen; source: string }[]) {
+  if (!sources.length) return;
+  const exportName = ownerNames(exportSeen.value ?? "").join(" | ") || ownerNameOnly(exportSeen.value ?? "");
+  const notes: string[] = [];
+  let severity: Finding["severity"] | null = null;
+  for (const source of sources) {
+    const earlierName = ownerNames(source.seen.value ?? "").join(" | ") || ownerNameOnly(source.seen.value ?? "");
+    const relation = ownerRelation(exportSeen.value ?? "", source.seen.value ?? "");
+    if (relation === "same") continue;
+    if (relation === "contained" || relation === "close") {
+      notes.push(`${source.source}: ${earlierName}`);
+      if (severity !== "check") severity = "warning";
+      continue;
+    }
+    notes.push(`${source.source}: ${earlierName}`);
+    severity = "check";
+  }
+  if (!severity) return;
+  findings.push(finding({
+    severity,
+    field: "owner",
+    certificateValue: exportName,
+    earlierValue: notes.join("; "),
+    earlierSource: sources.map((item) => item.source).join(", "),
+    messageEn: severity === "warning"
+      ? `The owner names are close but not written the same. Certificate: ${exportName}. ${notes.join(". ")}.`
+      : `Check this by eye. The owner names do not agree. Certificate: ${exportName}. ${notes.join(". ")}.`,
+    messageEs: severity === "warning"
+      ? `Los nombres del propietario se parecen, pero no están escritos igual.`
+      : `Revíselo a ojo. Los nombres del propietario no coinciden.`,
+  }));
+}
+
+function ownerRelation(left: string, right: string): "same" | "contained" | "close" | "different" {
+  const a = nameTokens(left);
+  const b = nameTokens(right);
+  if (!a.length || !b.length) return "different";
+  if (a.join(" ") === b.join(" ")) return "same";
+  const aSet = new Set(a);
+  const bSet = new Set(b);
+  if (a.every((token) => bSet.has(token)) || b.every((token) => aSet.has(token))) return "contained";
+  if (!namesClearlyDiffer(left, right) || similarText(a.join(" "), b.join(" "))) return "close";
+  return "different";
 }
 
 function compareOwner(findings: Finding[], exportSeen: Seen, earlier: Seen, source: string) {
@@ -1730,6 +1797,12 @@ function missingValue(findings: Finding[], en: string, es: string, exportSeen: S
   }));
 }
 
+function sentence(value: string): string {
+  const text = value.trim();
+  if (!text) return text;
+  return text[0].toUpperCase() + text.slice(1);
+}
+
 function finding(partial: Partial<Finding> & Pick<Finding, "severity" | "field" | "messageEn" | "messageEs">): Finding {
   return {
     id: `${partial.severity}-${partial.field}-${partial.petLabel ?? ""}-${partial.certificateValue ?? ""}-${partial.earlierValue ?? ""}-${findingsCount++}`,
@@ -1741,6 +1814,8 @@ function finding(partial: Partial<Finding> & Pick<Finding, "severity" | "field" 
     documentId: partial.documentId,
     fieldPath: partial.fieldPath,
     ...partial,
+    messageEn: sentence(partial.messageEn),
+    messageEs: sentence(partial.messageEs),
   };
 }
 
@@ -1775,15 +1850,31 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
     const current = out[index];
     const papers = new Map<string, string>();
     for (const findingItem of [current, item]) {
-      for (const paper of paperNames(findingItem.earlierSource)) {
-        if (!papers.has(paper)) papers.set(paper, findingItem.earlierValue ?? "—");
+      if (findingItem.earlierSource?.includes(",") && findingItem.earlierValue?.includes(":")) {
+        for (const part of findingItem.earlierValue.split(";")) {
+          const [paper, value] = part.split(":").map((bit) => bit.trim());
+          if (paper && value) papers.set(paper, value);
+        }
+        continue;
+      }
+      if (findingItem.leftLabel && findingItem.leftLabel !== "export certificate") papers.set(findingItem.leftLabel, findingItem.certificateValue ?? "—");
+      if (findingItem.rightLabel) papers.set(findingItem.rightLabel, findingItem.earlierValue ?? "—");
+      if (!findingItem.leftLabel && findingItem.earlierSource && !findingItem.earlierSource.includes(",")) {
+        papers.set(findingItem.earlierSource, findingItem.earlierValue ?? "—");
       }
     }
-    const listed = [...papers.entries()].map(([paper, value]) => `${paper}: ${value}`);
+    const certificate = current.certificateValue ?? item.certificateValue ?? "";
+    const differing = [...papers.entries()].filter(([, value]) => normalizeChip(value) !== normalizeChip(certificate));
+    const listed = differing.map(([paper, value]) => `${paper}: ${value}`);
+    const oneDigit = differing.length === 1 && normalizeChip(certificate) && normalizeChip(differing[0][1]) && levenshtein(normalizeChip(certificate)!, normalizeChip(differing[0][1])!) === 1;
     out[index] = {
       ...current,
-      earlierSource: [...papers.keys()].join(", "),
-      messageEn: `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${item.certificateValue ?? current.certificateValue ?? "—"}. ${listed.join(". ")}.`,
+      earlierSource: differing.map(([paper]) => paper).join(", "),
+      earlierValue: differing.map(([paper, value]) => `${paper}: ${value}`).join("; "),
+      certificateValue: certificate,
+      messageEn: oneDigit
+        ? `${item.petLabel}: Check this by eye. The ${differing[0][0]} handwriting reads one digit differently.`
+        : `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${certificate || "—"}. ${listed.join(". ")}.`,
       messageEs: `${item.petLabel}: Revíselo a ojo. El microchip no coincide en todos los papeles.`,
     };
   }

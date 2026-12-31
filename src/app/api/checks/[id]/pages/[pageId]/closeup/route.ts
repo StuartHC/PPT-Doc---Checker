@@ -24,9 +24,9 @@ export async function GET(
   const needle = field.toLowerCase();
   const region = read?.regions?.find((item) => {
     const name = item.field.toLowerCase();
-    return name === needle || needle.includes(name) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
-  });
-  const reliable = field !== "owner" && !page?.spread && region && region.w > 0.04 && region.h > 0.02 && region.w < 0.9 && region.h < 0.9;
+    return name === needle || needle.includes(name) || name.includes(needle) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
+  }) ?? fallbackRegion(needle);
+  const reliable = Boolean(region && region.w > 0.02 && region.h > 0.015);
   const cropped = reliable
     ? await cropEnlarge(image, region)
     : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
@@ -39,4 +39,12 @@ export async function GET(
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });
+}
+
+function fallbackRegion(field: string): { x: number; y: number; w: number; h: number } | null {
+  if (/chip|birth|breed|species|sex|name/.test(field)) return { x: 0.04, y: 0.04, w: 0.92, h: 0.28 };
+  if (/rabies|batch|vaccine|manufacturer|valid/.test(field)) return { x: 0.04, y: 0.28, w: 0.92, h: 0.22 };
+  if (/parasite|product/.test(field)) return { x: 0.04, y: 0.55, w: 0.92, h: 0.22 };
+  if (/owner/.test(field)) return { x: 0.04, y: 0.72, w: 0.92, h: 0.24 };
+  return null;
 }

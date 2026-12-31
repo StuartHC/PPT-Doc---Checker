@@ -5,8 +5,8 @@ export const MAX_FILE_BYTES = 40 * 1024 * 1024;
 
 /** Hosted requests that run too long are cut off around 30 seconds. Finish earlier and resume. */
 export const HOST_REQUEST_BUDGET_MS = 30_000;
-export const READ_REQUEST_BUDGET_MS = 20_000;
-export const DEFERRED_START_BUDGET_MS = 15_000;
+export const READ_REQUEST_BUDGET_MS = 26_000;
+export const DEFERRED_START_BUDGET_MS = 24_000;
 export const DEFERRED_POLL_BUDGET_MS = 10_000;
 export const READ_PARALLEL = 3;
 export const DEFERRED_STUCK_MS = 180_000;

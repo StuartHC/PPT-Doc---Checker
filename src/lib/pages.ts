@@ -184,9 +184,11 @@ export function defaultCriticalBoxes(): { field: string; x: number; y: number; w
 }
 
 export async function shrinkForModel(jpeg: Buffer): Promise<Buffer> {
-  if (jpeg.length <= 3_500_000) return jpeg;
+  const meta = await sharp(jpeg).metadata();
+  const longEdge = Math.max(meta.width ?? 0, meta.height ?? 0);
+  if (jpeg.length <= 1_200_000 && longEdge <= 1600) return jpeg;
   return sharp(jpeg)
-    .resize({ width: 1800, height: 1800, fit: "inside", withoutEnlargement: true })
-    .jpeg({ quality: 80 })
+    .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 78 })
     .toBuffer();
 }

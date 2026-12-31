@@ -281,8 +281,15 @@ export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
   const out: VaccineRow[] = [];
   for (const row of rows) {
     const date = parseDate(row.dateGiven.value) ?? row.dateGiven.value ?? "";
-    const existing = out.find((item) => diseaseGroup(item.disease) === diseaseGroup(row.disease) && (parseDate(item.dateGiven.value) ?? item.dateGiven.value ?? "") === date && date);
+    const batch = (row.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const existing = out.find((item) => {
+      const sameDisease = diseaseGroup(item.disease) === diseaseGroup(row.disease) || (!item.disease && !row.disease);
+      const sameDay = (parseDate(item.dateGiven.value) ?? item.dateGiven.value ?? "") === date && Boolean(date);
+      const itemBatch = (item.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      return sameDisease && (sameDay || (batch && itemBatch === batch));
+    });
     if (!existing) {
+      if (!row.batch.value && !row.dateGiven.value && out.some((item) => item.batch.value)) continue;
       out.push(row);
       continue;
     }
