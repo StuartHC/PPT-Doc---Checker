@@ -233,6 +233,7 @@ function stampChip(value: string | null, page: PageRead, documentId: string, rol
     documentRole: role,
     filename,
     raw: value,
+    agreed: /Single read/.test(page.notes ?? "") ? false : undefined,
   });
 }
 

@@ -657,7 +657,10 @@ test("a certificate with a short chip and a one-letter batch stays one pet and r
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.pets.length, 1);
   assert.equal(result.findings.some((item) => /does not show a (distemper|parvovirus|hepatitis|leptospirosis) vaccination/.test(item.messageEn)), false);
-  assert.ok(result.findings.some((item) => item.severity === "problem" && /two different microchips/i.test(item.messageEn) && /page 2/i.test(item.messageEn) && /page 3/i.test(item.messageEn)));
+  const chipConflict = result.findings.find((item) => item.severity === "problem" && /two different microchips/i.test(item.messageEn));
+  assert.ok(chipConflict && /page 2/i.test(chipConflict.messageEn) && /page 3/i.test(chipConflict.messageEn));
+  assert.equal(/Check this by eye/i.test(chipConflict?.messageEn ?? ""), false);
+  assert.match(chipConflict?.messageEn ?? "", /Passport:/);
   assert.ok(result.findings.some((item) => item.severity === "problem" && /14 digits/.test(item.messageEn)));
   assert.equal(result.findings.filter((item) => item.field === "rabies batch").length, 1);
   assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem" && /AB13/.test(item.messageEn) && /Export certificate:/.test(item.messageEn)));

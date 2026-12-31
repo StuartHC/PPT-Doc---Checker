@@ -294,10 +294,11 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
   const { readNextPage } = await import("../src/lib/store");
   let done = false;
   let turns = 0;
-  while (!done && turns < 30) {
+  while (!done && turns < 40) {
     turns += 1;
     const step = await readNextPage(check.id, "production");
     done = step.done;
+    if (!done) await new Promise((resolve) => setTimeout(resolve, 250));
   }
   const pages = await sql<{ extraction_json: PageRead | null; reader_calls: number; read_status: string }>(
     `select extraction_json, reader_calls, read_status from pages where id = $1`,

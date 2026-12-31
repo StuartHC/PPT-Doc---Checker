@@ -759,7 +759,12 @@ function EyeCheck({ item, checkId, copy, lang, picturesOnly = false }: { item: F
         item.earlierPageId ? { pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field, date: item.rowDate } : null,
       ].filter((picture) => picture != null)).map((picture) => (
         <button key={`${picture.pageId}-${picture.label}`} type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}${picture.date ? `&date=${encodeURIComponent(picture.date)}` : ""}`)}>
-          <img className="page-img" src={`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}${picture.date ? `&date=${encodeURIComponent(picture.date)}` : ""}`} alt="" />
+          <img className="page-img" src={`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}${picture.date ? `&date=${encodeURIComponent(picture.date)}` : ""}`} alt="" onError={(event) => {
+            const image = event.currentTarget;
+            const full = `/api/checks/${checkId}/pages/${picture.pageId}`;
+            if (image.src.includes("/closeup")) image.src = full;
+            else image.closest("button")?.setAttribute("hidden", "");
+          }} />
           <span>{sourceLabel(picture.label, lang)}</span>
         </button>
       ))}

@@ -407,7 +407,12 @@ function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtractio
       leftLabel: `Certificate page ${sightings[0]?.page ?? ""}`.trim(),
       rightLabel: `Certificate page ${sightings.find((item) => item.page !== sightings[0]?.page)?.page ?? ""}`.trim(),
       paperValues: sightings.map((item) => ({ paper: `Certificate page ${item.page ?? "?"}`.trim(), value: item.value })),
-      messageEn: `The certificate shows two different microchips: ${listed}.`,
+      messageEn: `The certificate shows two different microchips: ${listed}. ${earlierDocs.filter(Boolean).map((doc) => {
+        const chip = doc!.pets[0]?.microchip.value;
+        if (!chip) return "";
+        const label = doc!.role === "cvs" ? "CVS" : doc!.role === "permit" ? "Import permit" : "Passport";
+        return `${label}: ${chip}`;
+      }).filter(Boolean).join(". ")}.`,
       messageEs: `El certificado muestra dos microchips distintos: ${listed}.`,
       pageId: sightings[0]?.pageId,
       earlierPageId: sightings.find((item) => item.pageId && item.pageId !== sightings[0]?.pageId)?.pageId,
@@ -471,6 +476,8 @@ function foldFieldProblems(findings: Finding[]): Finding[] {
   const problems = findings.filter((item) => item.severity === "problem");
   return findings.filter((item) => {
     if (item.severity === "problem") return true;
+    const handwrittenOnly = /handwriting reads/i.test(item.messageEn) && item.severity === "check";
+    if (handwrittenOnly) return true;
     return !problems.some((problem) => problem.field === item.field && (problem.petLabel === item.petLabel || !problem.petLabel || !item.petLabel));
   }).flatMap((item, index, kept) => {
     if (item.severity !== "problem") return [item];
@@ -479,9 +486,12 @@ function foldFieldProblems(findings: Finding[]): Finding[] {
     if (preferred !== item) return [];
     const extras = findings.filter((other) => other !== item && other.field === item.field);
     const pictures = [...(item.pictures ?? pictureList(item)), ...extras.flatMap((other) => other.pictures ?? pictureList(other))].filter((picture, pictureIndex, all) => all.findIndex((other) => other.pageId === picture.pageId && other.label === picture.label) === pictureIndex);
-    const extraText = extras.filter((other) => other.severity === "problem" || /does not match the certificate|unsure reading/.test(other.messageEn)).map((other) => other.messageEn).filter((text) => !item.messageEn.includes(text)).join(" ");
     const earlierSource = extras.map((other) => other.earlierSource).find((source) => source && /passport|CVS|permit/i.test(source)) ?? item.earlierSource;
-    return [{ ...item, pictures, earlierSource, messageEn: extraText ? sentence(`${item.messageEn} ${extraText}`) : item.messageEn }];
+    const papers = extras.flatMap((other) => other.paperValues ?? []);
+    const listed = papers.length && !/Passport:|CVS:|Import permit:/.test(item.messageEn)
+      ? ` ${papers.map((paper) => `${paper.paper}: ${paper.value}`).join(". ")}.`
+      : "";
+    return [{ ...item, pictures, earlierSource, paperValues: item.paperValues ?? (papers.length ? papers : item.paperValues), messageEn: sentence(`${item.messageEn}${listed}`) }];
   });
 }
 
@@ -618,7 +628,23 @@ function compareChipAgainst(
   const exportDigits = normalizeChip(exportChip.value);
   const earlierDigits = normalizeChip(earlier.value);
   const short = !exportDigits || exportDigits.length !== 15 || !earlierDigits || earlierDigits.length !== 15;
-  if (exportDigits && exportDigits === earlierDigits && !short) return;
+  if (exportDigits && exportDigits === earlierDigits && !short) {
+    if (exportChip.agreed === false || earlier.agreed === false || exportChip.confidence !== "high" || earlier.confidence !== "high") {
+      findings.push(finding({
+        severity: "check",
+        field: "microchip",
+        petLabel: label,
+        certificateValue: exportChip.value,
+        earlierValue: earlier.value,
+        earlierSource: source,
+        messageEn: `${label}: Check this by eye. The microchip was read only once.`,
+        messageEs: `${label}: Revíselo a ojo. El microchip se leyó una sola vez.`,
+        pageId: exportChip.pageId,
+        earlierPageId: earlier.pageId,
+      }));
+    }
+    return;
+  }
   const diffs = digitDiffs(exportChip.value, earlier.value);
   const lengthNote = chipLengthNote(exportDigits, earlierDigits);
   const severity = handwritten(earlier) || !accepted(earlier) ? "check" : "problem";
@@ -1402,7 +1428,21 @@ function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earl
     }));
     return;
   }
-  if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) return;
+  if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) {
+    if (exportSeen.agreed === false || earlier.agreed === false) {
+      findings.push(finding({
+        severity: "check",
+        field: "rabies batch",
+        petLabel: label,
+        certificateValue: exportSeen.value,
+        earlierValue: earlier.value,
+        earlierSource: source,
+        messageEn: `${label}: Check this by eye. The rabies batch was read only once.`,
+        messageEs: `${label}: Revíselo a ojo. El lote de rabia se leyó una sola vez.`,
+      }));
+    }
+    return;
+  }
   if (!exportSeen.value) {
     findings.push(unreadableField(label, "rabies batch", "lote de rabia", exportSeen));
     return;
