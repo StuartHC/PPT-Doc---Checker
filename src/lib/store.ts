@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
+import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, READ_STALE_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
 import { chooseRotation } from "./orient";
 import { countUploadPages, pageLooksBlank, renderUploadPage, splitSpread } from "./pages";
@@ -470,7 +470,7 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
     `update pages set read_status = 'pending', read_started_at = null
      where check_id = $1 and read_status in ('reading', 'orienting', 'second', 'third') and deferred_id is null
        and (read_started_ms is null or read_started_ms < $2)`,
-    [checkId, Date.now() - 28_000],
+    [checkId, Date.now() - READ_STALE_MS],
   );
   await dropDuplicatePages(checkId);
   await finishIfCapped(checkId);
@@ -482,7 +482,7 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
 
   const afterPoll = await loadReadPages(checkId);
   const starters = afterPoll.filter((page) => page.read_status === "pending" && (!onlyPageId || page.id === onlyPageId) && !(page.read_error_type === "timeout" && (page.read_started_ms ?? 0) > Date.now()));
-  const batch = starters.slice(0, READ_PARALLEL);
+  const batch = starters.slice(0, Math.max(READ_PARALLEL, starters.length));
   await Promise.all(batch.map(async (starter) => {
     const claimed = await sql<{ id: string }>(
       `update pages set read_status = 'reading', read_started_at = now(), read_started_ms = coalesce(read_started_ms, $2)

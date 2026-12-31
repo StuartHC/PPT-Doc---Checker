@@ -391,7 +391,7 @@ export async function startDeferredRead(args: {
 }
 
 function keyFieldPrompt(roleHint: string, filename: string, pageNumber: number): string {
-  const common = "Copy characters exactly. Do not guess a missing digit. If a value is unclear, keep what you can see and set confidence to low. Return JSON only, using the required schema. Leave a field null when it is not on this page.";
+  const common = "Copy characters exactly. Do not guess a missing digit. If a value is unclear, keep what you can see and set confidence to low. For every date field, copy the exact characters as written on the page. Do not rewrite, reorder, or complete a date. Return JSON only, using the required schema. Leave a field null when it is not on this page.";
   if (roleHint === "awb") {
     return `${common} This is an air waybill. Return only the AWB number, flight number, flight date, execution date, departure airport, destination airport, destination country, and consignee. Page ${pageNumber} of ${filename}.`;
   }
@@ -412,15 +412,17 @@ export async function readPageSync(args: {
   roleHint: string;
   filename: string;
   rotation?: 0 | 90 | 180 | 270;
+  lowRes?: boolean;
 }): Promise<{ page: PageRead; httpStatus: number; promptTokens: number | null; completionTokens: number | null }> {
   if (!readerConfigured() && !process.env.GROK_API_BASE) {
     throw Object.assign(new Error("The document reader is not configured. A Grok API key is required."), { errorType: "not_configured" });
   }
   const rotation = args.rotation ?? 0;
   const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
-  const image = await shrinkForModel(jpeg, args.roleHint);
+  const image = await shrinkForModel(jpeg, args.roleHint, Boolean(args.lowRes));
   const body = {
     model: readerModel(),
+    temperature: 0,
     reasoning_effort: "low",
     messages: [
       { role: "system", content: "You read key fields from one pet-travel document image. Do not write a full transcript." },
@@ -455,7 +457,9 @@ export async function readPageSync(args: {
     } catch (error) {
       lastStatus = 0;
       logEvent("sync_read", { status: "timeout_or_network", durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: safeError(error) });
-      if (attempt < 2) continue;
+      if (!args.lowRes) {
+        return readPageSync({ ...args, lowRes: true });
+      }
       throw Object.assign(new Error("The document reader did not finish this page in time."), { errorType: "timeout", httpStatus: 0 });
     }
     lastStatus = response.status;

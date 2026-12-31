@@ -4,7 +4,7 @@ import { logEvent, safeError } from "@/lib/log";
 import { getCheck, readNextPage } from "@/lib/store";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const blocked = refuseCrossSite(request);
