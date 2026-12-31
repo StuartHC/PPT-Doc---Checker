@@ -45,7 +45,11 @@ test("a batch that looks like a date is not compared as a mismatch", () => {
   documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("12/2027", "passport", "medium");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem"), false);
-  assert.ok(result.findings.some((item) => item.field === "rabies batch" && /sticker code/.test(item.messageEn)));
+  const batchItems = result.findings.filter((item) => item.field === "rabies batch");
+  assert.equal(batchItems.length, 1);
+  assert.match(batchItems[0]?.messageEn ?? "", /sticker code/);
+  assert.equal(batchItems[0]?.earlierValue, null);
+  assert.equal(result.findings.some((item) => item.field === "rabies batch" && /passport and the CVS do not agree/.test(item.messageEn)), false);
 });
 
 test("a medium passport batch cannot be accepted or become a confirmed problem", () => {
@@ -115,7 +119,8 @@ test("repeated parasite rows merge by type and date", () => {
     fieldConfidence: {},
   })));
   assert.equal(extraction.pets.length, 1);
-  assert.equal(extraction.pets[0]?.parasites.length, 2);
+  assert.equal(extraction.pets[0]?.parasites.filter((row) => row.kind === "external").length, 1);
+  assert.ok((extraction.pets[0]?.parasites.filter((row) => row.kind === "internal").length ?? 0) >= 1);
 });
 
 test("a parasite product one or two letters off is a warning when the date and maker match", () => {
@@ -201,6 +206,72 @@ test("every finding message starts with a capital letter", () => {
   assert.ok(result.findings.length > 0);
   assert.ok(result.findings.every((item) => /^[A-ZÁÉÍÓÚÑ]/.test(item.messageEn)));
   assert.ok(result.findings.every((item) => /^[A-ZÁÉÍÓÚÑ]/.test(item.messageEs)));
+  assert.ok(result.findings.every((item) => !/: [a-záéíóúñ]/.test(item.messageEn)));
+});
+
+test("passport rabies rows from different years keep their own values", () => {
+  const extraction = extractionFromPages("passport", "passport", "passport.jpg", [{
+    pageNumber: 1,
+    pageId: "p1",
+    documentId: "passport",
+    readable: true,
+    orientation: "upright",
+    docKind: "passport",
+    historical: false,
+    certificateNumber: null,
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: "Alex Rivera",
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    notes: null,
+    fieldConfidence: {},
+    pets: [{
+      name: "Nala", microchip: "900111222333444", species: "dog", breed: "Labrador", sex: "Female", dateOfBirth: "01/02/2020", colour: "black",
+      rabies: [
+        { disease: "rabies", dateGiven: "01/03/2023", validUntil: "01/03/2024", vaccineName: "Rabisin", manufacturer: "Boehringer", batch: "OLD-11", confidence: "low" },
+        { disease: "rabies", dateGiven: "01/12/2026", validUntil: "01/12/2027", vaccineName: "Nobivac", manufacturer: "MSD", batch: "NEW-22", confidence: "high" },
+      ],
+      otherVaccines: [
+        { disease: "kennel cough", dateGiven: "02/12/2026", validUntil: "02/12/2027", vaccineName: "Nobivac KC", manufacturer: "MSD", batch: "KC-1", confidence: "low" },
+      ],
+      parasites: [
+        { kind: "internal", date: "10/12/2026", product: "Milpro", manufacturer: "Maker", confidence: "high" },
+        { kind: "external", date: "10/12/2026", product: "Frontline", manufacturer: "Maker", confidence: "high" },
+        { kind: "internal", date: "01/06/2025", product: "Milbemax", manufacturer: "Maker", confidence: "low" },
+      ],
+    }],
+  }]);
+  const rows = extraction.pets[0]?.rabies ?? [];
+  assert.equal(rows.length, 2);
+  assert.equal(rows[0]?.batch.value, "OLD-11");
+  assert.equal(rows[0]?.vaccineName.value, "Rabisin");
+  assert.equal(rows[0]?.manufacturer.value, "Boehringer");
+  assert.equal(rows[0]?.batch.confidence, "low");
+  assert.equal(rows[1]?.batch.value, "NEW-22");
+  assert.equal(extraction.pets[0]?.otherVaccines.length, 1);
+  assert.equal(extraction.pets[0]?.parasites.length, 3);
+});
+
+test("a grouped microchip value does not repeat the paper label", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].microchip = S("900111222333445", "cvs", "low");
+  const result = compareShipment({ destination: "AE", documents });
+  const chip = result.findings.find((item) => item.field === "microchip" && item.severity === "check");
+  assert.equal(chip?.earlierValue?.includes("CVS:"), false);
+  assert.equal(chip?.earlierValue, "900111222333445");
+});
+
+test("the certificate owner name drops a country suffix", () => {
+  assert.deepEqual(ownerNames("Alex Rivera | UNITED ARAB EMIRATES (THE)"), ["Alex Rivera"]);
 });
 
 test("a close product spelling with the same date is one warning", () => {

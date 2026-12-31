@@ -760,7 +760,9 @@ function compareRabiesPapers(findings: Finding[], label: string, passportPet: Pe
   const passportRabies = passportPet ? latestRabies([passportPet]) : null;
   const cvsRabies = cvsPet ? latestRabies([cvsPet]) : null;
   if (!passportRabies || !cvsRabies) return;
-  compareSeenPair(findings, label, "rabies batch", passportRabies.batch, cvsRabies.batch, "passport", "CVS", (value) => normalizeBatch(value) ?? "");
+  if (!batchLooksLikeDate(passportRabies.batch.value) && !batchLooksLikeDate(cvsRabies.batch.value)) {
+    compareSeenPair(findings, label, "rabies batch", passportRabies.batch, cvsRabies.batch, "passport", "CVS", (value) => normalizeBatch(value) ?? "");
+  }
   if (parseDate(passportRabies.dateGiven.value) && parseDate(cvsRabies.dateGiven.value) && parseDate(passportRabies.dateGiven.value) !== parseDate(cvsRabies.dateGiven.value)) {
     compareSeenPair(findings, label, "rabies date", passportRabies.dateGiven, cvsRabies.dateGiven, "passport", "CVS", (value) => parseDate(value) ?? value ?? "");
   }
@@ -1813,7 +1815,8 @@ function missingValue(findings: Finding[], en: string, es: string, exportSeen: S
 function sentence(value: string): string {
   const text = value.trim();
   if (!text) return text;
-  return text[0].toUpperCase() + text.slice(1);
+  const capped = text[0].toUpperCase() + text.slice(1);
+  return capped.replace(/:\s+([a-záéíóúñ])/g, (_match, letter: string) => `: ${letter.toUpperCase()}`);
 }
 
 function finding(partial: Partial<Finding> & Pick<Finding, "severity" | "field" | "messageEn" | "messageEs">): Finding {
@@ -1863,11 +1866,14 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
     const current = out[index];
     const papers = new Map<string, string>();
     for (const findingItem of [current, item]) {
-      if (findingItem.earlierSource?.includes(",") && findingItem.earlierValue?.includes(":")) {
-        for (const part of findingItem.earlierValue.split(";")) {
-          const [paper, value] = part.split(":").map((bit) => bit.trim());
+      if (findingItem.earlierSource?.includes(",")) {
+        const paperNames = findingItem.earlierSource.split(",").map((part) => part.trim()).filter(Boolean);
+        const values = (findingItem.earlierValue ?? "").split(";").map((part) => part.trim());
+        paperNames.forEach((paper, paperIndex) => {
+          const raw = values[paperIndex] ?? values[0] ?? "—";
+          const value = raw.includes(":") ? raw.split(":").slice(1).join(":").trim() : raw;
           if (paper && value) papers.set(paper, value);
-        }
+        });
         continue;
       }
       if (findingItem.leftLabel && findingItem.leftLabel !== "export certificate") papers.set(findingItem.leftLabel, findingItem.certificateValue ?? "—");
@@ -1883,7 +1889,8 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
     out[index] = {
       ...current,
       earlierSource: differing.map(([paper]) => paper).join(", "),
-      earlierValue: differing.map(([paper, value]) => `${paper}: ${value}`).join("; "),
+      earlierValue: differing.map(([, value]) => value).join("; "),
+      rightLabel: differing.length === 1 ? differing[0][0] : current.rightLabel,
       certificateValue: certificate,
       messageEn: sentence(oneDigit
         ? `${item.petLabel}: Check this by eye. The ${differing[0][0]} handwriting reads one digit differently.`

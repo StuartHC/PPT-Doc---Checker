@@ -159,7 +159,7 @@ export async function cropEnlarge(
   const width = meta.width ?? 0;
   const height = meta.height ?? 0;
   if (!width || !height) return jpeg;
-  const pad = 0.04;
+  const pad = 0.07;
   const x = Math.max(0, Math.min(1, (box?.x ?? 0) - pad));
   const y = Math.max(0, Math.min(1, (box?.y ?? 0) - pad));
   const w = Math.max(0.12, Math.min(1 - x, (box?.w ?? 1) + pad * 2));

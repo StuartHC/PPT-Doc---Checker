@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
+import { batchLooksLikeDate } from "@/lib/normalize";
 import type { CheckResult, DocExtraction, DocRole, Finding } from "@/lib/types";
 
 type CheckSummary = {
@@ -847,19 +848,32 @@ function readingsFor(doc: DocumentInfo, lang: Lang): Reading[] {
     add(`pets.${index}.breed`, `${prefix}${fieldLabel("breed", lang)}`, pet.breed);
     add(`pets.${index}.sex`, `${prefix}${fieldLabel("sex", lang)}`, pet.sex);
     add(`pets.${index}.dateOfBirth`, `${prefix}${fieldLabel("date of birth", lang)}`, pet.dateOfBirth);
+    const seenRabies = new Set<string>();
     pet.rabies.forEach((row, rabiesIndex) => {
+      const key = [row.dateGiven.value, row.validUntil.value, row.vaccineName.value, row.manufacturer.value, row.batch.value].join("|");
+      if (seenRabies.has(key)) return;
+      seenRabies.add(key);
       add(`pets.${index}.rabies.${rabiesIndex}.dateGiven`, `${prefix}${fieldLabel("rabies date", lang)}`, row.dateGiven);
       add(`pets.${index}.rabies.${rabiesIndex}.validUntil`, `${prefix}${fieldLabel("rabies valid until", lang)}`, row.validUntil);
-      add(`pets.${index}.rabies.${rabiesIndex}.batch`, `${prefix}${fieldLabel("rabies batch", lang)}`, row.batch);
+      const batch = batchLooksLikeDate(row.batch.value) ? { ...row.batch, confidence: row.batch.confidence === "unreadable" ? "unreadable" as const : "low" as const } : row.batch;
+      add(`pets.${index}.rabies.${rabiesIndex}.batch`, `${prefix}${fieldLabel("rabies batch", lang)}`, batch);
       add(`pets.${index}.rabies.${rabiesIndex}.vaccineName`, `${prefix}${fieldLabel("rabies vaccine", lang)}`, row.vaccineName);
       add(`pets.${index}.rabies.${rabiesIndex}.manufacturer`, `${prefix}${fieldLabel("rabies manufacturer", lang)}`, row.manufacturer);
     });
+    const seenVaccines = new Set<string>();
     pet.otherVaccines.forEach((row, vaccineIndex) => {
+      const key = [row.disease, row.dateGiven.value, row.vaccineName.value, row.batch.value].join("|");
+      if (seenVaccines.has(key)) return;
+      seenVaccines.add(key);
       add(`pets.${index}.otherVaccines.${vaccineIndex}.vaccineName`, `${prefix}${row.disease || "vaccine"}`, row.vaccineName);
       add(`pets.${index}.otherVaccines.${vaccineIndex}.dateGiven`, `${prefix}${row.disease || "vaccine"} date`, row.dateGiven);
       add(`pets.${index}.otherVaccines.${vaccineIndex}.batch`, `${prefix}${row.disease || "vaccine"} batch`, row.batch);
     });
+    const seenParasites = new Set<string>();
     pet.parasites.forEach((row, parasiteIndex) => {
+      const key = [row.kind, row.date.value, row.product.value, row.manufacturer.value].join("|");
+      if (seenParasites.has(key)) return;
+      seenParasites.add(key);
       add(`pets.${index}.parasites.${parasiteIndex}.product`, `${prefix}${row.kind} product`, row.product);
       add(`pets.${index}.parasites.${parasiteIndex}.manufacturer`, `${prefix}${row.kind} maker`, row.manufacturer);
       add(`pets.${index}.parasites.${parasiteIndex}.date`, `${prefix}${row.kind} date`, row.date);

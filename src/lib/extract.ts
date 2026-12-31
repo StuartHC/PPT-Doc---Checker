@@ -1,4 +1,4 @@
-import { confident, levenshtein, normalizeChip, parseDate, yearFromExecution } from "./normalize";
+import { batchLooksLikeDate, confident, levenshtein, normalizeChip, parseDate, yearFromExecution } from "./normalize";
 import { acceptChip, acceptDate } from "./validate";
 import type {
   Confidence,
@@ -211,7 +211,8 @@ function stampDate(value: string | null, key: string, page: PageRead, documentId
 function mapVaccine(row: PageVaccine, page: PageRead, documentId: string, role: DocRole, filename: string): VaccineRow {
   const stamp = (value: string | null, cell: "dateGiven" | "validUntil" | "vaccineName" | "manufacturer" | "batch", date = false): Seen => {
     const accepted = date ? acceptDate(value) : { value, unread: !value };
-    const confidence = accepted.unread ? "unreadable" : (row.cells?.[cell] ?? row.confidence);
+    const dateShapedBatch = cell === "batch" && batchLooksLikeDate(value);
+    const confidence = accepted.unread ? "unreadable" : dateShapedBatch ? "low" : (row.cells?.[cell] ?? row.confidence);
     return seen(accepted.unread && date ? null : value, value || date ? confidence : "unreadable", {
       page: page.pageNumber,
       pageId: page.pageId,
@@ -278,43 +279,41 @@ function diseaseGroup(value: string | null | undefined): string {
   return text;
 }
 
-function vaccineScore(row: VaccineRow): number {
-  return [row.dateGiven, row.validUntil, row.vaccineName, row.manufacturer, row.batch].filter((item) => item.value).length
-    + (row.batch.confidence === "high" || row.vaccineName.confidence === "high" ? 1 : 0);
+function batchKey(value: string | null | undefined): string {
+  return (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function sameSeen(left: Seen, right: Seen): boolean {
+  return (left.value ?? "") === (right.value ?? "") && left.confidence === right.confidence;
+}
+
+function identicalVaccine(left: VaccineRow, right: VaccineRow): boolean {
+  return (left.disease ?? "") === (right.disease ?? "")
+    && sameSeen(left.dateGiven, right.dateGiven)
+    && sameSeen(left.validUntil, right.validUntil)
+    && sameSeen(left.vaccineName, right.vaccineName)
+    && sameSeen(left.manufacturer, right.manufacturer)
+    && sameSeen(left.batch, right.batch);
+}
+
+function punctuationBatchTwin(left: VaccineRow, right: VaccineRow): boolean {
+  const leftDate = parseDate(left.dateGiven.value);
+  const rightDate = parseDate(right.dateGiven.value);
+  if (!leftDate || leftDate !== rightDate) return false;
+  if (diseaseGroup(left.disease) !== diseaseGroup(right.disease) && (left.disease || right.disease)) return false;
+  if ((left.vaccineName.value ?? "") !== (right.vaccineName.value ?? "")) return false;
+  const leftBatch = batchKey(left.batch.value);
+  const rightBatch = batchKey(right.batch.value);
+  return Boolean(leftBatch && leftBatch === rightBatch && left.batch.value !== right.batch.value);
 }
 
 export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
   const out: VaccineRow[] = [];
   for (const row of rows) {
-    const date = parseDate(row.dateGiven.value) ?? row.dateGiven.value ?? "";
-    const batch = (row.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-    const existing = out.find((item) => {
-      const sameDisease = diseaseGroup(item.disease) === diseaseGroup(row.disease) || (!item.disease && !row.disease);
-      const sameDay = (parseDate(item.dateGiven.value) ?? item.dateGiven.value ?? "") === date && Boolean(date);
-      const itemBatch = (item.batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
-      return sameDisease && (sameDay || (batch && itemBatch === batch));
-    });
-    if (!existing) {
-      const sameDisease = out.filter((item) => diseaseGroup(item.disease) === diseaseGroup(row.disease) || (!item.disease && !row.disease));
-      const hasConfident = sameDisease.some((item) => (item.batch.value && confident(item.batch.confidence)) || (item.dateGiven.value && confident(item.dateGiven.confidence)));
-      const unreadExtra = (!row.batch.value || !confident(row.batch.confidence)) && (!row.dateGiven.value || !confident(row.dateGiven.confidence));
-      if (hasConfident && unreadExtra) continue;
-      out.push(row);
-      continue;
-    }
-    const fuller = vaccineScore(row) > vaccineScore(existing) ? row : existing;
-    const weaker = fuller === row ? existing : row;
-    const merged: VaccineRow = {
-      ...fuller,
-      vaccineName: fuller.vaccineName.value ? fuller.vaccineName : weaker.vaccineName,
-      manufacturer: fuller.manufacturer.value ? fuller.manufacturer : weaker.manufacturer,
-      batch: fuller.batch.value ? fuller.batch : weaker.batch,
-      validUntil: fuller.validUntil.value ? fuller.validUntil : weaker.validUntil,
-    };
-    if (weaker.vaccineName.value && fuller.vaccineName.value && weaker.vaccineName.value !== fuller.vaccineName.value) {
-      merged.vaccineName = { ...merged.vaccineName, reads: [...new Set([...(merged.vaccineName.reads ?? [fuller.vaccineName.value]), weaker.vaccineName.value])] };
-    }
-    out[out.indexOf(existing)] = merged;
+    const empty = !row.dateGiven.value && !row.batch.value && !row.vaccineName.value && !row.manufacturer.value && !row.validUntil.value;
+    if (empty && out.some((item) => item.dateGiven.value || item.batch.value || item.vaccineName.value)) continue;
+    if (out.some((item) => identicalVaccine(item, row) || punctuationBatchTwin(item, row))) continue;
+    out.push(row);
   }
   return out;
 }
@@ -322,31 +321,22 @@ export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
 function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
   const out: ParasiteRow[] = [];
   for (const row of rows) {
-    const date = parseDate(row.date.value) ?? row.date.value ?? "";
-    const existing = out.find((item) => item.kind === row.kind && (parseDate(item.date.value) ?? item.date.value ?? "") === date);
-    if (!existing) {
-      out.push({ ...row });
+    const empty = !row.date.value && !row.product.value && !row.manufacturer.value;
+    if (empty && out.some((item) => item.kind === row.kind && (item.date.value || item.product.value))) continue;
+    const duplicate = out.some((item) => item.kind === row.kind && sameSeen(item.date, row.date) && sameSeen(item.product, row.product) && sameSeen(item.manufacturer, row.manufacturer));
+    if (duplicate) continue;
+    const sameDate = parseDate(row.date.value);
+    const split = sameDate ? out.find((item) => item.kind === row.kind && parseDate(item.date.value) === sameDate && ((!item.manufacturer.value && row.manufacturer.value) || (item.manufacturer.value && !row.manufacturer.value))) : undefined;
+    if (split && row.product.value && split.product.value && row.product.value !== split.product.value) {
+      const productFirst = split.manufacturer.value ? split : row;
+      const ingredient = productFirst === split ? row : split;
+      split.product = { ...productFirst.product, value: `${productFirst.product.value} / ${ingredient.product.value}` };
+      if (!split.manufacturer.value && row.manufacturer.value) split.manufacturer = row.manufacturer;
       continue;
     }
-    if (row.product.value && existing.product.value && foldProduct(row.product.value) !== foldProduct(existing.product.value)) {
-      const joined = `${existing.product.value} / ${row.product.value}`;
-      existing.product = {
-        ...existing.product,
-        value: joined,
-        confidence: existing.product.confidence === "high" || row.product.confidence === "high" ? "high" : existing.product.confidence,
-        reads: [...new Set([...(existing.product.reads ?? [existing.product.value]), row.product.value])],
-      };
-    } else if (!existing.product.value && row.product.value) {
-      existing.product = row.product;
-    }
-    if (!existing.date.value && row.date.value) existing.date = row.date;
-    if (!existing.manufacturer.value && row.manufacturer.value) existing.manufacturer = row.manufacturer;
+    out.push({ ...row });
   }
   return out;
-}
-
-function foldProduct(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
 function better(a: Seen, b: Seen): Seen {

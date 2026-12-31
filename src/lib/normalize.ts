@@ -191,8 +191,13 @@ const ADDRESS_WORDS = new Set([
   "united", "arab", "apartment", "apt", "floor", "building", "urb", "urbanizacion",
 ]);
 
+function countryOnly(value: string): boolean {
+  const text = fold(value).replace(/\bthe\b/g, " ").replace(/\s+/g, " ").trim();
+  return /^(united arab emirates|uae|emirates|spain|espana|united kingdom|uk|great britain)$/.test(text);
+}
+
 export function ownerNames(value: string): string[] {
-  return value.split(/\s*[\/|]\s*|\n/).map((part) => ownerNameOnly(part)).filter(Boolean);
+  return value.split(/\s*[\/|]\s*|\n/).map((part) => ownerNameOnly(part)).filter((part) => part && !countryOnly(part));
 }
 
 export function ownerNameOnly(value: string): string {

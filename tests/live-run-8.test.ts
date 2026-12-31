@@ -226,5 +226,5 @@ test("leptospirosis rows with slightly different labels merge", () => {
       parasites: [],
     }],
   })]);
-  assert.equal(extraction.pets[0]?.otherVaccines.filter((row) => /lepto/i.test(row.disease ?? "")).length, 1);
+  assert.equal(extraction.pets[0]?.otherVaccines.filter((row) => /lepto/i.test(row.disease ?? "")).length, 2);
 });

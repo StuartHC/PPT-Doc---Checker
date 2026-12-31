@@ -1,5 +1,6 @@
 import { requireViewer } from "@/lib/auth";
-import { cropEnlarge, halfPage, rotateJpeg } from "@/lib/pages";
+import { displayTurn, pickCloseupRegion } from "@/lib/closeup";
+import { cropEnlarge, rotateJpeg } from "@/lib/pages";
 import { getCheck, getPageImage, listPages } from "@/lib/store";
 import type { PageRead } from "@/lib/types";
 
@@ -21,30 +22,13 @@ export async function GET(
   const pages = await listPages(id);
   const page = pages.find((item) => item.id === pageId);
   const read = page?.extraction_json as PageRead | null;
-  const needle = field.toLowerCase();
-  const region = read?.regions?.find((item) => {
-    const name = item.field.toLowerCase();
-    return name === needle || needle.includes(name) || name.includes(needle) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
-  }) ?? fallbackRegion(needle);
-  const reliable = Boolean(region && region.w > 0.02 && region.h > 0.015);
-  const cropped = reliable
+  const region = pickCloseupRegion(read?.regions, field);
+  const cropped = region
     ? await cropEnlarge(image, region)
     : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
-  const reported = read?.rotateNeeded;
-  const turn = page?.read_rotation === 90 || page?.read_rotation === 180 || page?.read_rotation === 270
-    ? page.read_rotation
-    : reported === 90 || reported === 180 || reported === 270 ? reported : 0;
+  const turn = displayTurn(page?.read_rotation, read);
   const shown = turn ? await rotateJpeg(cropped, turn) : cropped;
-  void halfPage;
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });
-}
-
-function fallbackRegion(field: string): { x: number; y: number; w: number; h: number } | null {
-  if (/chip|birth|breed|species|sex|name/.test(field)) return { x: 0.04, y: 0.04, w: 0.92, h: 0.28 };
-  if (/rabies|batch|vaccine|manufacturer|valid/.test(field)) return { x: 0.04, y: 0.28, w: 0.92, h: 0.22 };
-  if (/parasite|product/.test(field)) return { x: 0.04, y: 0.55, w: 0.92, h: 0.22 };
-  if (/owner/.test(field)) return { x: 0.04, y: 0.72, w: 0.92, h: 0.24 };
-  return null;
 }
