@@ -410,9 +410,9 @@ export async function pollDeferredRead(
     });
     return { ready: false, httpStatus: 0 };
   }
-  if (response.status === 202) {
-    logEvent("deferred_poll", { status: 202, durationMs: Date.now() - started, pageNumber: args.pageNumber });
-    return { ready: false, httpStatus: 202 };
+  if (response.status === 202 || response.status === 504) {
+    logEvent("deferred_poll", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber });
+    return { ready: false, httpStatus: response.status };
   }
   if (!response.ok) {
     await response.text();

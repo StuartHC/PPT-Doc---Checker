@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
 import { batchLooksLikeDate } from "@/lib/normalize";
 import { renderMessage } from "@/lib/message";
@@ -16,6 +16,7 @@ type CheckSummary = {
   outcome: string | null;
   updated_at: string;
   created_by_name: string;
+  route_504s?: number;
 };
 
 type DocumentInfo = {
@@ -45,7 +46,7 @@ type PageInfo = {
   read_completion_tokens: number | null;
   read_rotation?: number | null;
   read_started_ms?: number | null;
-  attempt_log?: { reason: string; durationMs: number; phase?: string }[] | null;
+  attempt_log?: { reason: string; durationMs: number; phase?: string; kind?: string; source?: string; at?: number }[] | null;
   first_json?: unknown;
   second_json?: unknown;
   third_json?: unknown;
@@ -85,6 +86,8 @@ export function Checker({ checkId }: { checkId?: string }) {
   const [stepChosen, setStepChosen] = useState(false);
   const [listLoaded, setListLoaded] = useState(false);
   const [canRetryRead, setCanRetryRead] = useState(false);
+  const readLoop = useRef(false);
+  const pendingRoute504 = useRef(0);
 
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
@@ -103,7 +106,7 @@ export function Checker({ checkId }: { checkId?: string }) {
   useEffect(() => {
     if (!checkId) refreshList();
     else refreshDetail(checkId);
-  }, [checkId]);
+  }, [checkId, readerReady]);
 
   async function refreshList() {
     try {
@@ -121,7 +124,10 @@ export function Checker({ checkId }: { checkId?: string }) {
       setError("Check not found.");
       return;
     }
-    setDetail(await res.json());
+    const data = await res.json() as Detail;
+    setDetail(data);
+    const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status));
+    if (data.check.status === "reading" && unfinished && readerReady && !readLoop.current) void readAll(false);
   }
 
   function toggleLang() {
@@ -215,7 +221,8 @@ export function Checker({ checkId }: { checkId?: string }) {
   }
 
   async function readAll(retry = false) {
-    if (!checkId) return;
+    if (!checkId || readLoop.current) return;
+    readLoop.current = true;
     setError("");
     setCanRetryRead(false);
     let guard = 0;
@@ -225,6 +232,11 @@ export function Checker({ checkId }: { checkId?: string }) {
         setBusy(copy.preparing);
         const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
         const prep = await prepared.json().catch(() => ({}));
+        if (prepared.status === 504 || prepared.status === 502) {
+          pendingRoute504.current += 1;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
         if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
         if (!prep.done) {
           setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
@@ -234,14 +246,27 @@ export function Checker({ checkId }: { checkId?: string }) {
         break;
       }
       guard = 0;
-      while (guard < 800) {
+      while (guard < 2500) {
         guard += 1;
         setBusy(copy.reading);
-        const res = await fetch(`/api/checks/${checkId}/read`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ retry: retry && guard === 1 }),
-        });
+        let res: Response;
+        try {
+          res = await fetch(`/api/checks/${checkId}/read`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ retry: retry && guard === 1, route504: pendingRoute504.current }),
+          });
+        } catch {
+          pendingRoute504.current += 1;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+        if (res.status === 504 || res.status === 502) {
+          pendingRoute504.current += 1;
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          continue;
+        }
+        if (pendingRoute504.current > 0 && res.ok) pendingRoute504.current = 0;
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
         const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
@@ -262,6 +287,8 @@ export function Checker({ checkId }: { checkId?: string }) {
       setCanRetryRead(true);
       setError(error instanceof Error ? error.message : copy.readStopped);
       await refreshDetail(checkId);
+    } finally {
+      readLoop.current = false;
     }
   }
 
@@ -481,7 +508,7 @@ export function Checker({ checkId }: { checkId?: string }) {
 
           <details className="review-box">
             <summary>{copy.technical}</summary>
-            <p className="small">{attemptSummary(detail.pages)}</p>
+            <p className="small">{attemptSummary(detail.pages, detail.check.route_504s ?? 0)}</p>
             {detail.pages.map((page) => {
               const doc = detail.documents.find((item) => item.id === page.document_id);
               return (
@@ -652,19 +679,30 @@ function correctionPath(finding: Finding): string | null {
   return null;
 }
 
-function attemptSummary(pages: PageInfo[]): string {
-  const counts = new Map<string, number>();
-  let duration = 0;
-  let attempts = 0;
+function attemptSummary(pages: PageInfo[], route504s = 0): string {
+  let paid = 0;
+  let polls = 0;
+  let reader504 = 0;
+  let replaced = 0;
+  let firstAt = Number.POSITIVE_INFINITY;
+  let lastAt = 0;
   for (const page of pages) {
     for (const entry of page.attempt_log ?? []) {
-      counts.set(entry.reason, (counts.get(entry.reason) ?? 0) + 1);
-      duration += entry.durationMs;
-      attempts += 1;
+      const kind = entry.kind ?? (entry.reason.startsWith("paid") ? "paid" : entry.reason.startsWith("poll") || entry.reason.includes("504") ? "poll" : "other");
+      if (kind === "paid" && entry.reason === "paid call") paid += 1;
+      if (kind === "poll") polls += 1;
+      if (entry.reason === "504 reader" || entry.reason === "504") reader504 += 1;
+      if (entry.reason === "replaced once") replaced += 1;
+      if (entry.at) {
+        firstAt = Math.min(firstAt, entry.at);
+        lastAt = Math.max(lastAt, entry.at);
+      }
     }
   }
-  if (!attempts) return "No reader attempts logged yet.";
-  return `Reader attempts: ${attempts}. ${[...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join(", ")}. Total ${duration} ms.`;
+  if (!paid && !polls && !route504s) return "No reader attempts logged yet.";
+  const elapsed = lastAt && Number.isFinite(firstAt) ? lastAt - firstAt : 0;
+  const replacedBit = replaced ? `, replaced: ${replaced}` : "";
+  return `paid calls: ${paid}, polls: ${polls}, 504s: ${reader504 + route504s} (route ${route504s}, reader ${reader504})${replacedBit}. Elapsed ${elapsed} ms.`;
 }
 
 function pageHasFields(page: PageInfo): boolean {
