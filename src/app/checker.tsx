@@ -40,6 +40,10 @@ type PageInfo = {
   read_fallback: string | null;
   read_prompt_tokens: number | null;
   read_completion_tokens: number | null;
+  read_rotation?: number | null;
+  first_json?: unknown;
+  second_json?: unknown;
+  third_json?: unknown;
   extraction_json: { pets?: { microchip?: string | null; rabies?: unknown[] }[]; awbNumber?: string | null; certificateNumber?: string | null } | null;
 };
 
@@ -472,6 +476,17 @@ export function Checker({ checkId }: { checkId?: string }) {
                 </p>
               );
             })}
+            <button className="ghost" type="button" onClick={() => {
+              const payload = detail.pages.map((page) => ({
+                page: page.page_number,
+                rotation: page.read_rotation ?? 0,
+                first: page.first_json ?? null,
+                second: page.second_json ?? null,
+                third: page.third_json ?? null,
+              }));
+              void navigator.clipboard.writeText(JSON.stringify(payload));
+            }}>{copy.copyRaw}</button>
+            <button className="ghost" type="button" onClick={() => { void fetch(`/api/checks/${detail.check.id}/recompare`, { method: "POST" }).then(() => refreshDetail(detail.check.id)); }}>{copy.recompareStored}</button>
           </details>
 
           <div style={{ marginTop: 12 }}>
@@ -918,7 +933,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
             {readable.map((doc) => <option key={doc.id} value={doc.id}>{roleLabel(doc.role, lang)}</option>)}
           </select>
           <div className="reading-list">
-            {readings.length === 0 && <p className="muted">{copy.noReading}</p>}
+            {readings.length === 0 && <p className="muted">{selected.read_status === "read" ? copy.statusEmpty : copy.noReading}</p>}
             {readings.map((reading) => (
               <button type="button" key={reading.path} onClick={() => chooseReading(reading)}>
                 <strong>{reading.label}</strong>

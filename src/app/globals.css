@@ -254,6 +254,11 @@ details.review-box summary {
   display: grid;
   gap: 8px;
   margin-top: 8px;
+  align-items: start;
+}
+.closeups .page-img {
+  max-height: 280px;
+  object-fit: contain;
 }
 @media (min-width: 800px) {
   .closeups { grid-template-columns: 1fr 1fr; }

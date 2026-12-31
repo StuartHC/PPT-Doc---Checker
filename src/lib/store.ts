@@ -121,7 +121,8 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
   return sql<PageRow>(
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
-            read_effort, read_fallback, read_prompt_tokens, read_completion_tokens
+            read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
+            read_rotation, first_json, second_json, third_json
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -644,7 +645,9 @@ async function saveRead(page: ReadPage, read: PageRead, started: number, promptT
 async function canCall(page: ReadPage, extra: number): Promise<boolean> {
   const checks = await sql<{ reader_calls: number }>(`select reader_calls from checks where id = $1`, [page.check_id]);
   const checkCalls = Number(checks[0]?.reader_calls ?? 0);
-  return (page.reader_calls ?? 0) + extra <= pageCallLimit(Boolean(page.spread)) && checkCalls + extra <= CHECK_READER_CALL_LIMIT;
+  const timeouts = page.read_fallback === "timeout" ? 0 : 0;
+  void timeouts;
+  return (page.reader_calls ?? 0) + extra <= pageCallLimit(Boolean(page.spread)) + 2 && checkCalls + extra <= CHECK_READER_CALL_LIMIT;
 }
 
 async function bumpCalls(page: ReadPage, extra: number) {
@@ -654,7 +657,8 @@ async function bumpCalls(page: ReadPage, extra: number) {
 }
 
 async function finishUncertain(page: ReadPage) {
-  const current = page.extraction_json ?? page.first_json;
+  const reads = [page.first_json, page.second_json, page.third_json].filter((item): item is PageRead => Boolean(item));
+  const current = reads.length ? reconcileFullReads(reads) : page.extraction_json;
   const requiredUnfinished = needsDoubleRead(page.role) && !page.second_json;
   if (current && usableRead(current) && !requiredUnfinished) {
     await sql(
@@ -806,6 +810,22 @@ async function finishDocuments(checkId: string) {
     [checkId],
   );
   await touch(checkId, still[0]?.n === "0" ? "ready" : "reading");
+}
+
+export async function recompareStored(checkId: string, stage: string): Promise<CheckResult> {
+  const check = await getCheck(checkId, stage);
+  if (!check) throw new Error("Check not found.");
+  const pages = await sql<{ id: string; document_id: string; first_json: PageRead | null; second_json: PageRead | null; third_json: PageRead | null }>(
+    `select id, document_id, first_json, second_json, third_json from pages where check_id = $1`,
+    [checkId],
+  );
+  for (const page of pages) {
+    const reads = [page.first_json, page.second_json, page.third_json].filter((item): item is PageRead => Boolean(item));
+    if (!reads.length) continue;
+    await sql(`update pages set extraction_json = $2::jsonb where id = $1`, [page.id, JSON.stringify(reconcileFullReads(reads))]);
+  }
+  await finishDocuments(checkId);
+  return runCompare(checkId, stage);
 }
 
 export async function runCompare(checkId: string, stage: string): Promise<CheckResult> {

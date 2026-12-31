@@ -14,6 +14,7 @@ export const READ_PARALLEL = 3;
 export const PAGE_READER_CALL_LIMIT = 4;
 export const SPREAD_READER_CALL_LIMIT = 7;
 export const CHECK_READER_CALL_LIMIT = 168;
+export const PAGE_TIMEOUT_ALLOWANCE = 2;
 
 export function pageCallLimit(spread: boolean): number {
   return spread ? SPREAD_READER_CALL_LIMIT : PAGE_READER_CALL_LIMIT;

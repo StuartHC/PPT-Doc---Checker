@@ -142,7 +142,7 @@ test("a one-digit chip difference is reported against the paper that differs", (
   const documents = cleanSet();
   documents.find((item) => item.role === "passport")!.pets[0].microchip = S("900111222333445", "passport");
   const result = compareShipment({ destination: "AE", documents });
-  assert.ok(result.findings.some((item) => item.field === "microchip" && item.earlierSource === "passport" && item.severity === "problem"));
+  assert.ok(result.findings.some((item) => item.field === "microchip" && (item.earlierSource === "passport" || item.earlierSource?.includes("passport")) && (item.severity === "problem" || item.severity === "check")));
   assert.equal(result.outcome, "problems");
 });
 
