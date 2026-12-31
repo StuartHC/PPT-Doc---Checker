@@ -2167,7 +2167,7 @@ function prepareDocuments(documents: DocExtraction[]): DocExtraction[] {
   }
   expandDocumentDates(prepared);
   flagImplausibleDates(prepared, departure);
-  clearFarCvsDates(prepared, departure);
+  clearFarDates(prepared, departure);
   for (const doc of prepared) {
     if (doc.role === "export_certificate") continue;
     for (const pet of doc.pets) flagSharedBatches([...pet.rabies, ...pet.otherVaccines]);
@@ -2283,7 +2283,7 @@ function expandDocumentDates(documents: DocExtraction[]) {
   }
 }
 
-function clearFarCvsDates(documents: DocExtraction[], departure: string | null) {
+function clearFarDates(documents: DocExtraction[], departure: string | null) {
   if (!departure) return;
   const departureYear = Number(departure.slice(0, 4));
   if (!departureYear) return;
@@ -2297,7 +2297,6 @@ function clearFarCvsDates(documents: DocExtraction[], departure: string | null) 
     seenValue.implausible = true;
   };
   for (const doc of documents) {
-    if (doc.role !== "cvs") continue;
     for (const pet of doc.pets) {
       for (const row of [...pet.rabies, ...pet.otherVaccines]) {
         clear(row.dateGiven);

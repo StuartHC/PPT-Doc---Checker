@@ -47,6 +47,8 @@ type PageInfo = {
   read_rotation?: number | null;
   read_started_ms?: number | null;
   pick_suggested?: boolean | null;
+  read_seconds?: number | string | null;
+  orient_done?: boolean | null;
   attempt_log?: { reason: string; durationMs: number; phase?: string; kind?: string; source?: string; at?: number }[] | null;
   first_json?: unknown;
   second_json?: unknown;
@@ -137,7 +139,7 @@ export function Checker({ checkId }: { checkId?: string }) {
     const holdKey = hold.map((page) => page.id).join(",");
     if (holdKey && pickedReady.current !== holdKey) {
       pickedReady.current = holdKey;
-      setPickedPages(hold.filter((page) => page.pick_suggested !== false).map((page) => page.id));
+      setPickedPages([]);
     }
     if (!holdKey) pickedReady.current = "";
   }
@@ -322,6 +324,14 @@ export function Checker({ checkId }: { checkId?: string }) {
             setCanRetryRead(true);
             setError(data.failures.map((item: { filename: string; pageNumber: number; error: string }) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
           }
+          if (!data.waitingForPages) {
+            const latest = await fetch(`/api/checks/${checkId}`);
+            const body = await latest.json().catch(() => ({}));
+            if (body.check?.result_json) {
+              setStep(3);
+              setStepChosen(true);
+            }
+          }
           break;
         }
         if (data.waiting) await new Promise((resolve) => setTimeout(resolve, 1500));
@@ -403,7 +413,8 @@ export function Checker({ checkId }: { checkId?: string }) {
     window.location.href = "/";
   }
 
-  const result = detail?.check.result_json ?? null;
+  const unreadCount = detail?.pages.filter((page) => !["read", "error", "skipped"].includes(page.read_status)).length ?? 0;
+  const result = unreadCount === 0 ? detail?.check.result_json ?? null : null;
   const pending = detail?.pages.some((page) => page.read_status === "pending" || page.read_status === "error") ?? false;
   const hasExport = detail?.documents.some((doc) => doc.role === "export_certificate") ?? false;
   const hasEarlier = detail?.documents.some((doc) => doc.role !== "export_certificate" && doc.role !== "anexo_c") ?? false;
@@ -506,7 +517,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           {step === 3 && !result && (
             <section className="card">
               <h2>{copy.step3}</h2>
-              <p className="muted">{busy ? copy.readingPages : detail.pages.length > 0 && detail.pages.every((page) => page.read_status === "read" || page.read_status === "error") ? copy.readyToCheck : detail.documents.length > 0 ? copy.resultUnread : copy.resultPending}</p>
+              <p className="muted">{unreadCount === 1 ? copy.stillReadingOne : unreadCount > 0 ? copy.stillReading.replace("{n}", String(unreadCount)) : busy ? copy.readingPages : detail.pages.length > 0 && detail.pages.every((page) => page.read_status === "read" || page.read_status === "error" || page.read_status === "skipped") ? copy.readyToCheck : detail.documents.length > 0 ? copy.resultUnread : copy.resultPending}</p>
               <button className="primary" type="button" onClick={() => { setStep(hasExport ? 2 : 1); setStepChosen(true); }}>
                 {hasExport ? copy.step2 : copy.step1}
               </button>
@@ -617,6 +628,10 @@ export function Checker({ checkId }: { checkId?: string }) {
             <ReviewPanel detail={detail} copy={copy} lang={lang} open={false} focus={null} onToggle={() => undefined} onSaved={() => refreshDetail(checkId)} />
           )}
 
+          {detail.pages.some((page) => page.read_seconds != null) && (
+            <p className="read-footer">{readFooter(detail.pages, copy)}</p>
+          )}
+
           {step === 2 && (
             <section className="card">
               <h2>{copy.step2}</h2>
@@ -678,25 +693,44 @@ function PassportPicker(props: {
   onToggle: (pageId: string) => void;
   onConfirm: () => void;
 }) {
+  const [zoom, setZoom] = useState<string | null>(null);
   return (
     <div style={{ marginTop: 14 }}>
       <p className="small">{props.copy.passportPickHint}</p>
       <div className="page-pick">
         {props.pages.map((page) => {
           const picked = props.picked.includes(page.id);
+          const src = `/api/checks/${props.checkId}/pages/${page.id}`;
           return (
-            <button key={page.id} type="button" className={picked ? "picked" : ""} aria-pressed={picked} onClick={() => props.onToggle(page.id)}>
-              <img src={`/api/checks/${props.checkId}/pages/${page.id}`} alt={`${props.copy.page} ${page.page_number}`} />
-              {props.copy.page} {page.page_number}
-            </button>
+            <div key={page.id} className={picked ? "pick-card picked" : "pick-card"}>
+              <button type="button" className="pick-zoom" onClick={() => setZoom(src)}>
+                <img src={src} alt={`${props.copy.page} ${page.page_number}`} />
+              </button>
+              <button type="button" className={picked ? "picked" : ""} aria-pressed={picked} onClick={() => props.onToggle(page.id)}>
+                {picked ? props.copy.pageSelected : props.copy.pageSelect} · {props.copy.page} {page.page_number}
+              </button>
+            </div>
           );
         })}
       </div>
       <div style={{ marginTop: 10 }}>
         <button className="primary" type="button" onClick={() => props.onConfirm()}>{props.copy.passportPick}</button>
       </div>
+      {zoom && (
+        <button type="button" className="zoom" onClick={() => setZoom(null)}>
+          <img className="page-img zoom-fit" src={zoom} alt="" />
+        </button>
+      )}
     </div>
   );
+}
+
+function readFooter(pages: PageInfo[], copy: ReturnType<typeof t>): string {
+  const timed = pages.filter((page) => page.read_seconds != null && page.read_status !== "skipped");
+  const seconds = timed.map((page) => Number(page.read_seconds)).filter((value) => Number.isFinite(value));
+  const slowest = seconds.length ? Math.max(...seconds) : 0;
+  const total = seconds.reduce((sum, value) => sum + value, 0);
+  return `${copy.readPages} ${timed.length} · ${copy.readSlowest} ${slowest.toFixed(1)}s · ${copy.readTotal} ${total.toFixed(1)}s`;
 }
 
 function UploadSlot(props: {

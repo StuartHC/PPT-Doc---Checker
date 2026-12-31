@@ -216,6 +216,16 @@ test("the UAE parasite window is 14 days before departure", () => {
   assert.equal(flagged.findings.some((item) => item.field === "internal parasite treatment" && item.severity === "problem" && /outside the 14 days/.test(item.messageEn)), true);
 });
 
+test("a passport valid-until year far from departure is unread", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].validUntil = S("01/12/2021", "passport", "high");
+  const marked = markReadings(documents).find((item) => item.role === "passport")!;
+  assert.equal(marked.pets[0].rabies[0].validUntil.value, null);
+  assert.equal(marked.pets[0].rabies[0].validUntil.confidence, "unreadable");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.severity === "problem" && /2021/.test(item.messageEn + (item.earlierValue ?? ""))), false);
+});
+
 test("an unread export certificate cannot be treated as a missing vaccine", () => {
   const documents = cleanSet();
   const exportDoc = documents.find((item) => item.role === "export_certificate")!;
