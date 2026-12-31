@@ -6,16 +6,21 @@ import type { Confidence, PageRead } from "./types";
 const SYSTEM = `You read one page of a pet travel document. Transcribe only what is printed or handwritten on THIS page.
 Rules:
 - Copy characters exactly. Do not correct spelling, do not add a missing digit, do not guess a value from what a correct document usually says.
+- Transcribe every date exactly as written. If the year is written with two digits, keep those two digits. Do not expand 26 to 2016 or 2026.
 - If a character is unclear, keep what you can see and set confidence to low. If you cannot read a field, use null and confidence unreadable.
 - Compare each handwritten digit with the same writer's other digits on this page. A 2 can look like a 1 or a 7. Do not assume the year from context.
 - List every character you find ambiguous, with the field name.
 - The page may be photographed sideways or upside down. Read the text in the orientation it was written.
 - A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Return vaccine and parasite tables as rows in page order, with the table name and the row number starting at 1. Do not reorder rows.
-- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
+- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. Each sticker's batch belongs only to its own row. Never copy a batch from another row, even if the sticker is nearby. The batch or lot is the code printed on the sticker, never the expiry date or expiry month. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
+- Parasite treatments: return one entry per product. Each entry has the product name, strength, ingredients, maker and date together. Do not split ingredients, a repeated ADMINISTRADO line, or the same product into extra entries.
+- Set handwritten true if the values on this page are handwritten rather than printed or typed.
+- On the passport, CVS, export certificate and import permit, copy the pet name, breed, sex and date of birth as separate fields. The breed is the breed or cross, never the pet's name. If the page shows a name but no breed, leave breed null.
+- On an air waybill, copy the flight number and the flight date. If the flight date has no year, copy the day and month and also copy the execution date.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.
-- For critical fields, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1. The box must use this image as it was sent, even if the text is sideways.
+- For every vaccine and parasite field you return, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1. The box must use this image as it was sent, even if the text is sideways. Name the boxes exactly: microchip, rabies date, rabies valid until, rabies vaccine, rabies batch, rabies manufacturer, and for each other vaccine and parasite row use internal parasite product, internal parasite date, external parasite product, external parasite date, or the disease name plus batch. When a page has more than one rabies row, also name a box for each row as rabies date followed by that row's date, and rabies valid until followed by that row's date. For a valid-until box, cover only the date cell and the valid-until cell of that same row, plus the column headers. Include the row label or column header in the box when the field alone would be unclear.
 - Set rotateNeeded to 0, 90, 180 or 270: the clockwise turn that would make the text upright. Set spread true only if this image shows two facing pages side by side.
 Return JSON only.`;
 
@@ -23,7 +28,7 @@ const SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: [
-    "readable", "orientation", "rotateNeeded", "spread", "docKind", "historical", "certificateNumber", "awbNumber",
+    "readable", "orientation", "rotateNeeded", "handwritten", "spread", "docKind", "historical", "certificateNumber", "awbNumber",
     "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
     "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
     "permitPort", "issueDate", "executionDate", "pets", "notes", "fieldConfidence", "ambiguous", "regions",
@@ -32,6 +37,7 @@ const SCHEMA = {
     readable: { type: "boolean" },
     orientation: { type: "string", enum: ["upright", "rotated", "unknown"] },
     rotateNeeded: { type: "integer", enum: [0, 90, 180, 270] },
+    handwritten: { type: "boolean" },
     spread: { type: "boolean" },
     docKind: { type: "string" },
     historical: { type: "boolean" },
@@ -314,7 +320,7 @@ export async function startDeferredRead(args: {
   }
   const rotation = args.rotation ?? 0;
   const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
-  const image = await shrinkForModel(jpeg);
+  const image = await shrinkForModel(jpeg, args.roleHint);
   const prompt = [
     `Staff filed this upload as: ${args.roleHint}.`,
     `File name: ${args.filename}. Page ${args.pageNumber}.`,
@@ -586,6 +592,7 @@ function normalizePage(
     readable: raw.readable !== false,
     orientation: raw.orientation === "rotated" || raw.orientation === "upright" ? raw.orientation : "unknown",
     rotateNeeded: raw.rotateNeeded === 90 || raw.rotateNeeded === 180 || raw.rotateNeeded === 270 ? raw.rotateNeeded : 0,
+    handwritten: raw.handwritten === true,
     spread: raw.spread === true,
     docKind: typeof raw.docKind === "string" ? raw.docKind : "unknown",
     historical: raw.historical === true,

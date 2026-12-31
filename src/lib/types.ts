@@ -24,6 +24,8 @@ export interface Seen {
   workedOut?: boolean;
   reads?: string[];
   agreed?: boolean;
+  handwritten?: boolean;
+  implausible?: boolean;
 }
 
 export interface VaccineRow {
@@ -80,6 +82,7 @@ export interface DocExtraction {
   pets: PetFields[];
   unreadablePages: number[];
   notes: string[];
+  chipSightings?: { value: string; page?: number; pageId?: string; confidence: Confidence; agreed?: boolean }[];
 }
 
 export interface PageRead {
@@ -89,6 +92,7 @@ export interface PageRead {
   readable: boolean;
   orientation: "upright" | "rotated" | "unknown";
   rotateNeeded?: 0 | 90 | 180 | 270;
+  handwritten?: boolean;
   spread?: boolean;
   docKind: string;
   historical: boolean;
@@ -180,6 +184,10 @@ export interface Finding {
   earlierFieldPath?: string;
   leftLabel?: string;
   rightLabel?: string;
+  pictures?: { pageId: string; label: string; field: string; date?: string }[];
+  paperValues?: { paper: string; value: string }[];
+  rowDate?: string;
+  confirmValues?: string[];
   region?: FieldRegion;
   earlierRegion?: FieldRegion;
 }

@@ -251,10 +251,14 @@ details.review-box summary {
 }
 
 .closeups {
-  display: grid;
+  display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin-top: 8px;
-  align-items: start;
+  align-items: flex-start;
+}
+.closeups > div {
+  flex: 1 0 100%;
 }
 .closeups .page-img {
   max-height: 280px;
@@ -275,7 +279,7 @@ details.review-box summary {
   max-height: none;
 }
 @media (min-width: 800px) {
-  .closeups { grid-template-columns: 1fr 1fr; }
+  .closeups { display: flex; }
 }
 
 .notice {

@@ -87,18 +87,19 @@ test("an unreadable required value cannot give a green light", () => {
   assert.notEqual(result.outcome, "all_good");
 });
 
-test("small owner-name differences are warnings", () => {
+test("a contained owner name is not an item", () => {
   const documents = cleanSet();
   documents.find((item) => item.role === "export_certificate")!.consignee = S("Alex Rivera", "export_certificate");
   documents.find((item) => item.role === "awb")!.consignee = S("Alex Rivera Gomez", "awb");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.outcome, "all_good");
-  assert.ok(result.findings.some((item) => item.field === "owner" && item.severity === "warning"));
+  assert.equal(result.findings.some((item) => item.field === "owner"), false);
 });
 
 test("dates and chips normalise", () => {
   assert.equal(parseDate("04 DEC 2026"), "2026-12-04");
   assert.equal(parseDate("22/12/2026"), "2026-12-22");
+  assert.equal(parseDate("26/11/26"), "2026-11-26");
   assert.equal(normalizeChip("900 111 222 333 444"), "900111222333444");
 });
 

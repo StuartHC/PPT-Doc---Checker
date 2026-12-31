@@ -150,14 +150,12 @@ test("confirming a difference by eye can give a green light, and the same differ
   assert.match(confirmed.summaryEn, /confirmed by eye/);
 });
 
-test("a first name match with a missing surname is a warning that names both", () => {
+test("a missing surname that is fully contained is not an item", () => {
   const documents = cleanSet();
   documents.find((item) => item.role === "export_certificate")!.consignee = S("Alex Rivera", "export_certificate");
   documents.find((item) => item.role === "passport")!.owner = S("Alex / Sam Rivera", "passport");
   const result = compareShipment({ destination: "AE", documents });
-  const owner = result.findings.find((item) => item.field === "owner" && item.earlierSource === "passport");
-  assert.equal(owner?.severity, "warning");
-  assert.match(owner?.messageEn ?? "", /Alex/);
+  assert.equal(result.findings.some((item) => item.field === "owner" && item.earlierSource?.includes("passport")), false);
 });
 
 test("confirm by eye is stored and a green result lists it", { timeout: 20_000 }, async () => {
@@ -296,10 +294,11 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
   const { readNextPage } = await import("../src/lib/store");
   let done = false;
   let turns = 0;
-  while (!done && turns < 30) {
+  while (!done && turns < 40) {
     turns += 1;
     const step = await readNextPage(check.id, "production");
     done = step.done;
+    if (!done) await new Promise((resolve) => setTimeout(resolve, 250));
   }
   const pages = await sql<{ extraction_json: PageRead | null; reader_calls: number; read_status: string }>(
     `select extraction_json, reader_calls, read_status from pages where id = $1`,

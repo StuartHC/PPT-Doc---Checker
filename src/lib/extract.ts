@@ -1,4 +1,4 @@
-import { confident, levenshtein, normalizeChip, parseDate, yearFromExecution } from "./normalize";
+import { batchLooksLikeDate, confident, levenshtein, normalizeChip, parseDate, yearFromExecution } from "./normalize";
 import { acceptChip, acceptDate } from "./validate";
 import type {
   Confidence,
@@ -49,6 +49,11 @@ export function extractionFromPages(
     pets: mergePets(pages, documentId, role, filename),
     unreadablePages,
     notes: pages.map((page) => page.notes).filter((note): note is string => Boolean(note)),
+    chipSightings: pages.flatMap((page) => page.pets.flatMap((pet) => {
+      const digits = normalizeChip(pet.microchip);
+      if (!digits) return [];
+      return [{ value: pet.microchip!.trim(), page: page.pageNumber, pageId: page.pageId, confidence: page.fieldConfidence.microchip ?? "high" }];
+    })),
   };
 
   // Anexo C pages that arrived inside the export certificate upload stay available
@@ -110,7 +115,7 @@ function mergePets(pages: PageRead[], documentId: string, role: DocRole, filenam
       mappedPets.push(mapped);
     }
   }
-  return mergeAnimalPages(mappedPets, role === "other");
+  return mergeAnimalPages(mappedPets, role === "other", role);
 }
 
 function chipsCompatible(a: string, b: string): boolean {
@@ -123,15 +128,40 @@ function chipsCompatible(a: string, b: string): boolean {
   return levenshtein(a, b) <= 1;
 }
 
-export function mergeAnimalPages(pets: PetFields[], history = false): PetFields[] {
-  if (pets.length <= 1) return pets;
-  const chips = pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
+export function declaresSeveralAnimals(pets: PetFields[]): boolean {
+  const names = [...new Set(pets.map((pet) => (pet.name.value ?? "").trim().toLowerCase()).filter(Boolean))];
+  if (names.length > 1) return true;
+  const fullChips = [...new Set(pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip && chip.length === 15)))];
+  if (fullChips.length < 2 || names.length === 1) return false;
+  return fullChips.every((chip) => pets.some((pet) => normalizeChip(pet.microchip.value) === chip && (pet.rabies.length > 0 || pet.otherVaccines.length > 0 || Boolean(pet.name.value))));
+}
+
+export function mergeAnimalPages(pets: PetFields[], history = false, role?: string): PetFields[] {
+  const cleaned = pets.map((pet) => {
+    const copy = clonePetFields(pet);
+    copy.rabies = mergeVaccines(copy.rabies);
+    copy.otherVaccines = mergeVaccines(copy.otherVaccines);
+    return copy;
+  });
+  if (cleaned.length <= 1) return cleaned;
+  const oneAnimalDocument = role === "export_certificate" || role === "passport" || role === "cvs" || role === "permit";
+  if (oneAnimalDocument && !declaresSeveralAnimals(cleaned)) {
+    const merged = clonePetFields(cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? cleaned[0]);
+    for (const extra of cleaned) {
+      if (extra === merged) continue;
+      absorbPet(merged, extra);
+    }
+    const full = cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15);
+    if (full) merged.microchip = full.microchip;
+    return [merged];
+  }
+  const chips = cleaned.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
   const unique = [...new Set(chips)];
   const hardConflict = unique.some((chip, index) => unique.slice(index + 1).some((other) => chip.length === 15 && other.length === 15 && chip !== other && levenshtein(chip, other) > 1));
-  if (hardConflict) return pets;
-  if (!history && unique.length > 1) return pets;
-  const merged = clonePetFields(pets.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? pets[0]);
-  for (const extra of pets) {
+  if (hardConflict) return cleaned;
+  if (!history && unique.length > 1) return cleaned;
+  const merged = clonePetFields(cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? cleaned[0]);
+  for (const extra of cleaned) {
     if (extra === merged) continue;
     absorbPet(merged, extra);
   }
@@ -163,7 +193,7 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
       filename,
       ambiguous: page.ambiguous?.[key],
     });
-  return {
+  const mapped = {
     name: stamp(pet.name, "name"),
     microchip: stampChip(pet.microchip, page, documentId, role, filename),
     species: stamp(pet.species, "species"),
@@ -175,6 +205,23 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
     otherVaccines: mergeVaccines(pet.otherVaccines.map((row) => mapVaccine(row, page, documentId, role, filename))),
     parasites: mergeParasites(pet.parasites.map((row) => mapParasite(row, page, documentId, role, filename))),
   };
+  if (role !== "export_certificate") markSharedPageBatches([...mapped.rabies, ...mapped.otherVaccines]);
+  return mapped;
+}
+
+function markSharedPageBatches(rows: VaccineRow[]) {
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const left = (rows[i].batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const right = (rows[j].batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (!left || left !== right) continue;
+      const differentDate = parseDate(rows[i].dateGiven.value) && parseDate(rows[j].dateGiven.value) && parseDate(rows[i].dateGiven.value) !== parseDate(rows[j].dateGiven.value);
+      const differentVaccine = Boolean(rows[i].vaccineName.value && rows[j].vaccineName.value && rows[i].vaccineName.value !== rows[j].vaccineName.value);
+      if (!differentDate && !differentVaccine) continue;
+      rows[i].batch = { ...rows[i].batch, confidence: "low" };
+      rows[j].batch = { ...rows[j].batch, confidence: "low" };
+    }
+  }
 }
 
 function stampChip(value: string | null, page: PageRead, documentId: string, role: DocRole, filename: string): Seen {
@@ -186,6 +233,7 @@ function stampChip(value: string | null, page: PageRead, documentId: string, rol
     documentRole: role,
     filename,
     raw: value,
+    agreed: /Single read/.test(page.notes ?? "") ? false : undefined,
   });
 }
 
@@ -205,7 +253,8 @@ function stampDate(value: string | null, key: string, page: PageRead, documentId
 function mapVaccine(row: PageVaccine, page: PageRead, documentId: string, role: DocRole, filename: string): VaccineRow {
   const stamp = (value: string | null, cell: "dateGiven" | "validUntil" | "vaccineName" | "manufacturer" | "batch", date = false): Seen => {
     const accepted = date ? acceptDate(value) : { value, unread: !value };
-    const confidence = accepted.unread ? "unreadable" : (row.cells?.[cell] ?? row.confidence);
+    const dateShapedBatch = cell === "batch" && batchLooksLikeDate(value);
+    const confidence = accepted.unread ? "unreadable" : dateShapedBatch ? "low" : (row.cells?.[cell] ?? row.confidence);
     return seen(accepted.unread && date ? null : value, value || date ? confidence : "unreadable", {
       page: page.pageNumber,
       pageId: page.pageId,
@@ -272,33 +321,37 @@ function diseaseGroup(value: string | null | undefined): string {
   return text;
 }
 
-function vaccineScore(row: VaccineRow): number {
-  return [row.dateGiven, row.validUntil, row.vaccineName, row.manufacturer, row.batch].filter((item) => item.value).length
-    + (row.batch.confidence === "high" || row.vaccineName.confidence === "high" ? 1 : 0);
+function batchKey(value: string | null | undefined): string {
+  return (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function sameVaccineValues(left: VaccineRow, right: VaccineRow): boolean {
+  return (left.disease ?? "") === (right.disease ?? "")
+    && (left.dateGiven.value ?? "") === (right.dateGiven.value ?? "")
+    && (left.validUntil.value ?? "") === (right.validUntil.value ?? "")
+    && (left.vaccineName.value ?? "") === (right.vaccineName.value ?? "")
+    && (left.manufacturer.value ?? "") === (right.manufacturer.value ?? "")
+    && (left.batch.value ?? "") === (right.batch.value ?? "");
+}
+
+function punctuationBatchTwin(left: VaccineRow, right: VaccineRow): boolean {
+  const leftDate = parseDate(left.dateGiven.value);
+  const rightDate = parseDate(right.dateGiven.value);
+  if (!leftDate || leftDate !== rightDate) return false;
+  if (diseaseGroup(left.disease) !== diseaseGroup(right.disease) && (left.disease || right.disease)) return false;
+  if ((left.vaccineName.value ?? "") !== (right.vaccineName.value ?? "")) return false;
+  const leftBatch = batchKey(left.batch.value);
+  const rightBatch = batchKey(right.batch.value);
+  return Boolean(leftBatch && leftBatch === rightBatch && left.batch.value !== right.batch.value);
 }
 
 export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
   const out: VaccineRow[] = [];
   for (const row of rows) {
-    const date = parseDate(row.dateGiven.value) ?? row.dateGiven.value ?? "";
-    const existing = out.find((item) => diseaseGroup(item.disease) === diseaseGroup(row.disease) && (parseDate(item.dateGiven.value) ?? item.dateGiven.value ?? "") === date && date);
-    if (!existing) {
-      out.push(row);
-      continue;
-    }
-    const fuller = vaccineScore(row) > vaccineScore(existing) ? row : existing;
-    const weaker = fuller === row ? existing : row;
-    const merged: VaccineRow = {
-      ...fuller,
-      vaccineName: fuller.vaccineName.value ? fuller.vaccineName : weaker.vaccineName,
-      manufacturer: fuller.manufacturer.value ? fuller.manufacturer : weaker.manufacturer,
-      batch: fuller.batch.value ? fuller.batch : weaker.batch,
-      validUntil: fuller.validUntil.value ? fuller.validUntil : weaker.validUntil,
-    };
-    if (weaker.vaccineName.value && fuller.vaccineName.value && weaker.vaccineName.value !== fuller.vaccineName.value) {
-      merged.vaccineName = { ...merged.vaccineName, reads: [...new Set([...(merged.vaccineName.reads ?? [fuller.vaccineName.value]), weaker.vaccineName.value])] };
-    }
-    out[out.indexOf(existing)] = merged;
+    const empty = !row.dateGiven.value && !row.batch.value && !row.vaccineName.value && !row.manufacturer.value && !row.validUntil.value;
+    if (empty && out.some((item) => item.dateGiven.value || item.batch.value || item.vaccineName.value)) continue;
+    if (out.some((item) => sameVaccineValues(item, row) || punctuationBatchTwin(item, row))) continue;
+    out.push(row);
   }
   return out;
 }
@@ -306,31 +359,13 @@ export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
 function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
   const out: ParasiteRow[] = [];
   for (const row of rows) {
-    const date = parseDate(row.date.value) ?? row.date.value ?? "";
-    const existing = out.find((item) => item.kind === row.kind && (parseDate(item.date.value) ?? item.date.value ?? "") === date);
-    if (!existing) {
-      out.push({ ...row });
-      continue;
-    }
-    if (row.product.value && existing.product.value && foldProduct(row.product.value) !== foldProduct(existing.product.value)) {
-      const joined = `${existing.product.value} / ${row.product.value}`;
-      existing.product = {
-        ...existing.product,
-        value: joined,
-        confidence: existing.product.confidence === "high" || row.product.confidence === "high" ? "high" : existing.product.confidence,
-        reads: [...new Set([...(existing.product.reads ?? [existing.product.value]), row.product.value])],
-      };
-    } else if (!existing.product.value && row.product.value) {
-      existing.product = row.product;
-    }
-    if (!existing.date.value && row.date.value) existing.date = row.date;
-    if (!existing.manufacturer.value && row.manufacturer.value) existing.manufacturer = row.manufacturer;
+    const empty = !row.date.value && !row.product.value && !row.manufacturer.value;
+    if (empty && out.some((item) => item.kind === row.kind && (item.date.value || item.product.value))) continue;
+    const duplicate = out.some((item) => item.kind === row.kind && (item.date.value ?? "") === (row.date.value ?? "") && (item.product.value ?? "") === (row.product.value ?? "") && (item.manufacturer.value ?? "") === (row.manufacturer.value ?? ""));
+    if (duplicate) continue;
+    out.push({ ...row });
   }
   return out;
-}
-
-function foldProduct(value: string): string {
-  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
 function better(a: Seen, b: Seen): Seen {
@@ -341,7 +376,7 @@ function better(a: Seen, b: Seen): Seen {
 }
 
 function hasPetSignal(pet: PetFields): boolean {
-  return Boolean(pet.microchip.value || pet.name.value || pet.breed.value || pet.rabies.length || pet.species.value);
+  return Boolean(pet.microchip.value || pet.name.value || pet.breed.value || pet.rabies.length || pet.otherVaccines.length || pet.parasites.length || pet.species.value);
 }
 
 function pick(

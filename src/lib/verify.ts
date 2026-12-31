@@ -46,8 +46,26 @@ function parasiteKey(row: PageParasite, index: number): string {
   return `${row.kind || "unknown"}:${row.date || ""}:${row.row ?? index + 1}`;
 }
 
+function sameVaccineRead(left: PageVaccine, right: PageVaccine): boolean {
+  if (vaccineDisease(left) !== vaccineDisease(right)) return false;
+  if (left.dateGiven && right.dateGiven && !sameDay(left.dateGiven, right.dateGiven)) return false;
+  if (left.row && right.row && left.row === right.row) return true;
+  const leftBatch = (left.batch || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const rightBatch = (right.batch || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  if (leftBatch && rightBatch) return leftBatch === rightBatch;
+  if ((left.vaccineName || "") && (right.vaccineName || "") && left.vaccineName !== right.vaccineName) return false;
+  return Boolean(left.dateGiven && right.dateGiven);
+}
+
+function sameParasiteRow(left: PageParasite, right: PageParasite): boolean {
+  if (left.kind !== right.kind) return false;
+  if (left.date && right.date && !sameDay(left.date, right.date)) return false;
+  if ((left.product || "") && (right.product || "") && left.product !== right.product) return false;
+  return Boolean(left.date || right.date || left.product || right.product);
+}
+
 function matchParasite(rows: PageParasite[], target: PageParasite): PageParasite | null {
-  return rows.find((row) => row.kind === target.kind && (row.date || "") === (target.date || "")) ?? null;
+  return rows.find((row) => sameParasiteRow(row, target)) ?? null;
 }
 
 function vaccineDisease(row: PageVaccine): string {
@@ -56,46 +74,56 @@ function vaccineDisease(row: PageVaccine): string {
   return text;
 }
 
-function vaccineFullness(row: PageVaccine): number {
-  return [row.dateGiven, row.validUntil, row.vaccineName, row.manufacturer, row.batch].filter(Boolean).length;
+function sameDay(left: string | null | undefined, right: string | null | undefined): boolean {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  const parsedLeft = parseDate(left);
+  const parsedRight = parseDate(right);
+  return Boolean(parsedLeft && parsedRight && parsedLeft === parsedRight);
+}
+
+function batchKey(value: string | null | undefined): string {
+  return (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+function identicalPageVaccine(left: PageVaccine, right: PageVaccine): boolean {
+  return vaccineDisease(left) === vaccineDisease(right)
+    && (left.dateGiven || "") === (right.dateGiven || "")
+    && (left.validUntil || "") === (right.validUntil || "")
+    && (left.vaccineName || "") === (right.vaccineName || "")
+    && (left.manufacturer || "") === (right.manufacturer || "")
+    && (left.batch || "") === (right.batch || "");
+}
+
+function punctuationPageTwin(left: PageVaccine, right: PageVaccine): boolean {
+  if (vaccineDisease(left) !== vaccineDisease(right)) return false;
+  if (!sameDay(left.dateGiven, right.dateGiven)) return false;
+  if ((left.vaccineName || "") !== (right.vaccineName || "")) return false;
+  const leftBatch = batchKey(left.batch);
+  const rightBatch = batchKey(right.batch);
+  return Boolean(leftBatch && leftBatch === rightBatch && (left.batch || "") !== (right.batch || ""));
 }
 
 function mergeSameDate(rows: PageVaccine[]): PageVaccine[] {
   const out: PageVaccine[] = [];
   for (const row of rows) {
-    const existing = out.find((item) => vaccineDisease(item) === vaccineDisease(row) && item.dateGiven && item.dateGiven === row.dateGiven);
-    if (!existing) {
-      out.push(row);
-      continue;
-    }
-    const fuller = vaccineFullness(row) > vaccineFullness(existing) ? row : existing;
-    const weaker = fuller === row ? existing : row;
-    const merged = reconcileVaccine([fuller, weaker]);
-    merged.vaccineName = fuller.vaccineName || weaker.vaccineName;
-    merged.manufacturer = fuller.manufacturer || weaker.manufacturer;
-    merged.batch = fuller.batch || weaker.batch;
-    merged.validUntil = fuller.validUntil || weaker.validUntil;
-    if (fuller.vaccineName && weaker.vaccineName && fuller.vaccineName !== weaker.vaccineName) {
-      merged.readings = { ...(merged.readings ?? {}), vaccineName: [fuller.vaccineName, weaker.vaccineName] };
-      merged.confidence = "low";
-    }
-    out[out.indexOf(existing)] = merged;
+    const empty = !row.dateGiven && !row.batch && !row.vaccineName && !row.manufacturer && !row.validUntil;
+    if (empty && out.some((item) => item.dateGiven || item.batch || item.vaccineName)) continue;
+    if (out.some((item) => identicalPageVaccine(item, row) || punctuationPageTwin(item, row))) continue;
+    out.push(row);
   }
   return out;
 }
 
-function rowLooksSame(a: PageVaccine, b: PageVaccine): boolean {
-  if (a.dateGiven && b.dateGiven && parseDate(a.dateGiven) && parseDate(a.dateGiven) === parseDate(b.dateGiven)) return true;
-  if (a.batch && b.batch && sameCell(a.batch, b.batch)) return true;
-  return !a.dateGiven && !b.dateGiven && !a.batch && !b.batch;
-}
-
 function matchVaccine(rows: PageVaccine[], target: PageVaccine, index: number): PageVaccine | null {
+  const sameDate = rows.filter((row) => vaccineDisease(target) === vaccineDisease(row) && sameDay(target.dateGiven, row.dateGiven));
+  const batchMatch = sameDate.find((row) => target.batch && row.batch && batchKey(target.batch) === batchKey(row.batch));
+  if (batchMatch) return batchMatch;
+  if (sameDate.length === 1) return sameDate[0];
   const key = vaccineKey(target, index);
   const byPosition = rows.find((row, rowIndex) => vaccineKey(row, rowIndex) === key);
-  if (byPosition && rowLooksSame(target, byPosition)) return byPosition;
-  if (byPosition && (!target.dateGiven || !byPosition.dateGiven || !target.batch || !byPosition.batch)) return byPosition;
-  return rows.find((row) => rowLooksSame(target, row) && (target.dateGiven || target.batch)) ?? byPosition ?? null;
+  if (byPosition && sameDay(target.dateGiven, byPosition.dateGiven)) return byPosition;
+  return null;
 }
 
 function reconcileVaccine(rows: PageVaccine[]): PageVaccine {
@@ -186,7 +214,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
     const seen = new Set<string>();
     const remember = (row: PageVaccine, index: number) => `${vaccineDisease(row)}|${row.dateGiven || ""}|${row.batch || ""}|${index}`;
     first[source].forEach((row, index) => {
-      const matched = pets.map((item) => item[source].find((candidate) => vaccineDisease(candidate) === vaccineDisease(row) && ((candidate.dateGiven && candidate.dateGiven === row.dateGiven) || (candidate.batch && candidate.batch === row.batch) || candidate.row === row.row)) ?? null).filter((item): item is PageVaccine => Boolean(item));
+      const matched = pets.map((item) => item[source].find((candidate) => sameVaccineRead(candidate, row)) ?? null).filter((item): item is PageVaccine => Boolean(item));
       const next = reconcileVaccine(matched.length ? matched : [row]);
       if ((next.vaccineName || "").includes("/")) next.confidence = "low";
       kept.push(next);
@@ -194,7 +222,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
     });
     pets.slice(1).forEach((item) => {
       item[source].forEach((row, index) => {
-        if (kept.some((existing) => vaccineDisease(existing) === vaccineDisease(row) && (existing.dateGiven === row.dateGiven || existing.batch === row.batch))) return;
+        if (kept.some((existing) => sameVaccineRead(existing, row))) return;
         const keptRow = reconcileVaccine([row]);
         keptRow.confidence = "low";
         kept.push(keptRow);
@@ -212,7 +240,7 @@ function reconcilePet(pets: PagePet[]): PagePet {
   });
   pets.slice(1).forEach((item) => {
     item.parasites.forEach((row) => {
-      if (keptParasites.some((existing) => existing.kind === row.kind && (existing.date || "") === (row.date || ""))) return;
+      if (keptParasites.some((existing) => sameParasiteRow(existing, row))) return;
       const kept = reconcileParasite([row]);
       kept.confidence = "low";
       keptParasites.push(kept);
@@ -245,7 +273,13 @@ export function reconcileFullReads(reads: PageRead[]): PageRead {
     base[key] = picked.value;
     base.fieldConfidence[key] = picked.confidence;
   }
-  base.regions = usable.find((page) => page.regions?.length)?.regions ?? base.regions;
+  const regions = new Map<string, NonNullable<PageRead["regions"]>[number]>();
+  for (const page of usable) {
+    for (const region of page.regions ?? []) {
+      if (!regions.has(region.field)) regions.set(region.field, region);
+    }
+  }
+  base.regions = [...regions.values()];
   return sanitizePage(base);
 }
 
@@ -256,6 +290,10 @@ export function sanitizePage(page: PageRead): PageRead {
     pet.microchip = chip.unread ? null : chip.value;
     if (chip.unread) next.fieldConfidence.microchip = "unreadable";
     else if (chip.flagged) next.fieldConfidence.microchip = "low";
+    if (pet.breed && pet.name && pet.breed.trim().toLowerCase() === pet.name.trim().toLowerCase()) {
+      pet.breed = null;
+      next.fieldConfidence.breed = "unreadable";
+    }
     const born = acceptDate(pet.dateOfBirth);
     if (pet.dateOfBirth && born.unread) {
       pet.dateOfBirth = null;

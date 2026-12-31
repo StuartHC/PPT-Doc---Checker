@@ -191,8 +191,13 @@ const ADDRESS_WORDS = new Set([
   "united", "arab", "apartment", "apt", "floor", "building", "urb", "urbanizacion",
 ]);
 
+function countryOnly(value: string): boolean {
+  const text = fold(value).replace(/\bthe\b/g, " ").replace(/\s+/g, " ").trim();
+  return /^(united arab emirates|uae|emirates|spain|espana|united kingdom|uk|great britain)$/.test(text);
+}
+
 export function ownerNames(value: string): string[] {
-  return value.split(/\s*[\/|]\s*|\n/).map((part) => ownerNameOnly(part)).filter(Boolean);
+  return value.split(/\s*[\/|]\s*|\n/).map((part) => ownerNameOnly(part)).filter((part) => part && !countryOnly(part));
 }
 
 export function ownerNameOnly(value: string): string {
@@ -234,6 +239,48 @@ export function levenshtein(a: string, b: string): number {
     }
   }
   return grid[a.length][b.length];
+}
+
+export function sameDate(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = parseDate(a);
+  const right = parseDate(b);
+  return Boolean(left && right && left === right);
+}
+
+export function sameText(a: string | null | undefined, b: string | null | undefined): boolean {
+  if (!a || !b) return false;
+  const clean = (value: string) => fold(value.replace(/[®™©]/g, ""));
+  return clean(a) === clean(b);
+}
+
+function looksLikeDateText(text: string): boolean {
+  if (parseDate(text)) return true;
+  return /^(0?[1-9]|1[0-2])[\/.\-](\d{2}|\d{4})$/.test(text) || /^([A-Za-z]{3,12})[\/.\-\s]+(\d{2}|\d{4})$/.test(text);
+}
+
+export function batchLooksLikeDate(value: string | null | undefined): boolean {
+  if (!value) return false;
+  const text = value.trim();
+  if (looksLikeDateText(text)) return true;
+  const asSeparator = text.replace(/[LlI|]/g, "/").replace(/\/+/g, "/");
+  const asDigits = text.replace(/[LlI|]/g, "1").replace(/[Oo]/g, "0");
+  const mixed = text.replace(/[LlI|]/g, "/").replace(/[Oo]/g, "0").replace(/\/+/g, "/");
+  return looksLikeDateText(asSeparator) || looksLikeDateText(asDigits) || looksLikeDateText(mixed);
+}
+
+export function parasiteProductKey(value: string): { brand: string; strength: string } {
+  const withoutNotes = value
+    .split(";")[0]
+    .replace(/\([^)]*\)/g, " ")
+    .replace(/\b\d+(?:[.,]\d+)?\s*(?:mg|mcg|g|ml|kg|%)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const strength = [...value.replace(/,/g, ".").matchAll(/(\d+(?:\.\d+)?)\s*(?:\/|-)\s*(\d+(?:\.\d+)?)/g)]
+    .map((match) => `${match[1]}/${match[2]}`)
+    .join("|")
+    || [...value.replace(/,/g, ".").matchAll(/(\d+(?:\.\d+)?)/g)].map((match) => match[1]).join("|");
+  const brand = fold(withoutNotes).replace(/[^a-z]/g, "");
+  return { brand, strength };
 }
 
 export function similarText(a: string, b: string): boolean {

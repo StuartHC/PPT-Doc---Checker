@@ -1,7 +1,7 @@
 import type { DocExtraction, DocRole, PetFields, Seen, VaccineRow } from "../src/lib/types";
 
 export function S(value: string | null, role: DocRole, confidence: Seen["confidence"] = "high"): Seen {
-  return { value, confidence: value ? confidence : "unreadable", documentRole: role, filename: role };
+  return { value, confidence: value ? confidence : "unreadable", documentRole: role, filename: role, agreed: value && confidence === "high" ? true : undefined };
 }
 
 export function pet(role: DocRole, over: Partial<Record<keyof PetFields, string>> & { rabies?: VaccineRow[]; parasites?: PetFields["parasites"] } = {}): PetFields {

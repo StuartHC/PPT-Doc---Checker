@@ -1,7 +1,18 @@
 import { requireViewer } from "@/lib/auth";
-import { cropEnlarge, halfPage, rotateJpeg } from "@/lib/pages";
-import { getCheck, getPageImage, listPages } from "@/lib/store";
+import { displayTurn, locateRabiesRow, pickCloseupRegion } from "@/lib/closeup";
+import { renderCloseup } from "@/lib/pages";
+import { getCheck, getPageImage, listDocuments, listPages } from "@/lib/store";
 import type { PageRead } from "@/lib/types";
+import sharp from "sharp";
+
+async function nearlyBlank(jpeg: Buffer): Promise<boolean> {
+  const { data, info } = await sharp(jpeg).resize({ width: 40, height: 40, fit: "fill" }).raw().toBuffer({ resolveWithObject: true });
+  let dark = 0;
+  for (let index = 0; index < data.length; index += info.channels) {
+    if (data[index] < 245 || data[index + 1] < 245 || data[index + 2] < 245) dark++;
+  }
+  return dark < 8;
+}
 
 export const runtime = "nodejs";
 
@@ -18,24 +29,23 @@ export async function GET(
   if (!image) return new Response("Not found", { status: 404 });
   const url = new URL(request.url);
   const field = url.searchParams.get("field") ?? "";
+  const date = url.searchParams.get("date");
   const pages = await listPages(id);
   const page = pages.find((item) => item.id === pageId);
   const read = page?.extraction_json as PageRead | null;
-  const needle = field.toLowerCase();
-  const region = read?.regions?.find((item) => {
-    const name = item.field.toLowerCase();
-    return name === needle || needle.includes(name) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
-  });
-  const reliable = field !== "owner" && !page?.spread && region && region.w > 0.04 && region.h > 0.02 && region.w < 0.9 && region.h < 0.9;
-  const cropped = reliable
-    ? await cropEnlarge(image, region)
-    : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
-  const reported = read?.rotateNeeded;
-  const turn = page?.read_rotation === 90 || page?.read_rotation === 180 || page?.read_rotation === 270
-    ? page.read_rotation
-    : reported === 90 || reported === 180 || reported === 270 ? reported : 0;
-  const shown = turn ? await rotateJpeg(cropped, turn) : cropped;
-  void halfPage;
+  const documents = await listDocuments(id);
+  const role = documents.find((item) => item.id === page?.document_id)?.role ?? null;
+  let region = pickCloseupRegion(read?.regions, field, date, role);
+  const rabiesRows = read?.pets?.flatMap((pet) => pet.rabies).filter((row) => row.dateGiven) ?? [];
+  if (!region && date && /rabies date|valid until/i.test(field)) {
+    region = await locateRabiesRow(image, date, role);
+  }
+  if (!region && rabiesRows.length <= 1) {
+    region = pickCloseupRegion(read?.regions, field, null, role);
+  }
+  const turn = displayTurn(page?.read_rotation, read);
+  let shown = await renderCloseup(image, region, turn);
+  if (!region || await nearlyBlank(shown)) shown = await renderCloseup(image, null, turn);
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });

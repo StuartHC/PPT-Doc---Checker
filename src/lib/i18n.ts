@@ -298,7 +298,9 @@ const fieldEs: Record<string, string> = {
 
 export function fieldLabel(field: string, lang: Lang): string {
   const table = lang === "es" ? fieldEs : fieldEn;
-  return table[field] ?? field;
+  const known = table[field];
+  if (known) return known;
+  return field ? field.charAt(0).toUpperCase() + field.slice(1) : field;
 }
 
 export function roleLabel(role: string, lang: Lang): string {

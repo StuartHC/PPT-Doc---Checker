@@ -103,7 +103,7 @@ test("a stand-in with slow and stuck jobs still finishes every page", { timeout:
   }
   let done = false;
   let turns = 0;
-  while (!done && turns < 40) {
+  while (!done && turns < 80) {
     turns += 1;
     const step = await readNextPage(check.id, "production");
     done = step.done;

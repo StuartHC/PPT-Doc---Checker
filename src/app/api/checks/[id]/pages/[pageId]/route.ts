@@ -1,6 +1,8 @@
 import { requireViewer } from "@/lib/auth";
+import { displayTurn } from "@/lib/closeup";
 import { rotateJpeg } from "@/lib/pages";
 import { getCheck, getPageImage, listPages } from "@/lib/store";
+import type { PageRead } from "@/lib/types";
 
 export const runtime = "nodejs";
 
@@ -17,7 +19,7 @@ export async function GET(
   if (!image) return new Response("Not found", { status: 404 });
   const pages = await listPages(id);
   const page = pages.find((item) => item.id === pageId);
-  const turn = page?.read_rotation === 90 || page?.read_rotation === 180 || page?.read_rotation === 270 ? page.read_rotation : 0;
+  const turn = displayTurn(page?.read_rotation, page?.extraction_json as PageRead | null);
   const shown = turn ? await rotateJpeg(image, turn) : image;
   return new Response(new Uint8Array(shown), {
     headers: {
