@@ -208,7 +208,7 @@ function compareShipmentFields(
     compareExact(findings, "AWB number", "número de AWB", exportDoc.awbNumber, awbDoc.awbNumber, normalizeAwb, true);
     const awbDate = workedAwbDate(awbDoc);
     compareDateField(findings, "Shipment", "departure date", "fecha de salida", exportDoc.departureDate, awbDate, true);
-    if (awbDate.workedOut && awbDate.value) {
+    if (awbDate.workedOut && awbDate.value && !findings.some((item) => item.field === "departure date" && item.severity === "warning")) {
       findings.push(finding({
         severity: "warning",
         field: "departure date",
@@ -604,15 +604,15 @@ function compareBreed(findings: Finding[], label: string, exportSeen: Seen, earl
     findings.push(unreadableField(label, "breed", "raza", exportSeen));
     return;
   }
-  if (!earlier?.value || !confident(earlier.confidence)) {
+  if (!earlier?.value) {
     findings.push(finding({
       severity: "unreadable",
       field: "breed",
       petLabel: label,
       certificateValue: exportSeen.value,
       earlierSource: source,
-      messageEn: `${label}: breed could not be read confidently on the ${source}.`,
-      messageEs: `${label}: no se pudo leer con seguridad la raza en ${source}.`,
+      messageEn: `${label}: breed could not be read on the ${source}.`,
+      messageEs: `${label}: no se pudo leer la raza en ${source}.`,
     }));
     return;
   }
@@ -622,6 +622,32 @@ function compareBreed(findings: Finding[], label: string, exportSeen: Seen, earl
   const aSet = new Set(a);
   const bSet = new Set(b);
   const extra = a.filter((token) => !bSet.has(token)).concat(b.filter((token) => !aSet.has(token)));
+  if (extra.length > 0 && similarText(exportSeen.value, earlier.value)) {
+    findings.push(finding({
+      severity: "warning",
+      field: "breed",
+      petLabel: label,
+      certificateValue: exportSeen.value,
+      earlierValue: earlier.value,
+      earlierSource: sourceLabel(earlier),
+      messageEn: `${label}: the breed spelling is close but not the same.`,
+      messageEs: `${label}: la raza está escrita de forma parecida, pero no igual.`,
+    }));
+    return;
+  }
+  if (extra.length > 0 && (exportSeen.confidence === "low" || earlier.confidence === "low" || exportSeen.confidence === "unreadable" || earlier.confidence === "unreadable")) {
+    findings.push(finding({
+      severity: "check",
+      field: "breed",
+      petLabel: label,
+      certificateValue: exportSeen.value,
+      earlierValue: earlier.value,
+      earlierSource: sourceLabel(earlier),
+      messageEn: `${label}: Check this by eye. The breed was not read confidently on both papers.`,
+      messageEs: `${label}: Revíselo a ojo. La raza no se leyó con seguridad en ambos papeles.`,
+    }));
+    return;
+  }
   if (extra.length > 0) {
     findings.push(finding({
       severity: "problem",
@@ -1705,7 +1731,7 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
       out.push(item);
       continue;
     }
-    const key = `${item.petLabel}|${item.certificateValue ?? ""}|${item.earlierValue ?? ""}`;
+    const key = item.petLabel || "chip";
     const index = seen.get(key);
     if (index == null) {
       seen.set(key, out.length);

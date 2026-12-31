@@ -104,6 +104,26 @@ export async function rotateJpeg(jpeg: Buffer, degrees: 90 | 180 | 270): Promise
   return sharp(jpeg).rotate(degrees).jpeg({ quality: 85 }).toBuffer();
 }
 
+export async function rotationSheet(jpeg: Buffer): Promise<Buffer> {
+  const panels = [];
+  for (const degrees of [0, 90, 180, 270] as const) {
+    const turned = degrees ? await rotateJpeg(jpeg, degrees) : jpeg;
+    panels.push(await sharp(turned).resize({ width: 420, height: 420, fit: "inside" }).jpeg().toBuffer());
+  }
+  const metas = await Promise.all(panels.map((panel) => sharp(panel).metadata()));
+  const width = Math.max(...metas.map((meta) => meta.width ?? 1));
+  const height = Math.max(...metas.map((meta) => meta.height ?? 1));
+  return sharp({ create: { width: width * 2, height: height * 2, channels: 3, background: { r: 255, g: 255, b: 255 } } })
+    .composite([
+      { input: panels[0], left: 0, top: 0 },
+      { input: panels[1], left: width, top: 0 },
+      { input: panels[2], left: 0, top: height },
+      { input: panels[3], left: width, top: height },
+    ])
+    .jpeg({ quality: 70 })
+    .toBuffer();
+}
+
 export async function reduceForOrient(jpeg: Buffer): Promise<Buffer> {
   return sharp(jpeg)
     .resize({ width: 900, height: 900, fit: "inside", withoutEnlargement: true })

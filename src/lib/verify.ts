@@ -23,7 +23,8 @@ function pickCell(reads: { value: string | null; confidence: Confidence }[]): { 
     return { value: present[0].value, confidence: "low", readings, agreed: false };
   }
   if (present.every((read) => sameCell(read.value, present[0].value))) {
-    return { value: present[0].value, confidence: cellConfidence(present.map((read) => read.confidence)), readings, agreed: true };
+    const confidence = present.every((read) => read.confidence === "high") ? "high" : "medium";
+    return { value: present[0].value, confidence, readings, agreed: true };
   }
   const counts = new Map<string, { value: string; n: number }>();
   for (const read of present) {
@@ -34,7 +35,7 @@ function pickCell(reads: { value: string | null; confidence: Confidence }[]): { 
   }
   const winner = [...counts.values()].sort((a, b) => b.n - a.n)[0];
   if (winner && winner.n >= 2) return { value: winner.value, confidence: "medium", readings, agreed: true };
-  return { value: null, confidence: "unreadable", readings, agreed: false };
+  return { value: present[0]?.value ?? null, confidence: "low", readings, agreed: false };
 }
 
 function vaccineKey(row: PageVaccine, index: number): string {
@@ -42,7 +43,15 @@ function vaccineKey(row: PageVaccine, index: number): string {
 }
 
 function parasiteKey(row: PageParasite, index: number): string {
-  return `${row.table || "parasites"}:${row.row ?? index + 1}`;
+  return `${row.kind || "unknown"}:${row.date || ""}:${row.row ?? index + 1}`;
+}
+
+function matchParasite(rows: PageParasite[], target: PageParasite): PageParasite | null {
+  return rows.find((row) => row.kind === target.kind && (row.date || "") === (target.date || "")) ?? null;
+}
+
+function vaccineDisease(row: PageVaccine): string {
+  return (row.disease || row.table || "").toLowerCase();
 }
 
 function rowLooksSame(a: PageVaccine, b: PageVaccine): boolean {
@@ -124,6 +133,10 @@ function reconcilePet(pets: PagePet[]): PagePet {
     } else {
       pet[field] = picked.value;
     }
+    (pet as PagePet & { marks?: Record<string, Confidence> }).marks = {
+      ...((pet as PagePet & { marks?: Record<string, Confidence> }).marks ?? {}),
+      [field]: picked.agreed ? (picked.confidence === "unreadable" ? "medium" : picked.confidence === "low" ? "medium" : picked.confidence) : "low",
+    };
   }
   const rabiesRows = new Map<string, PageVaccine[]>();
   pets.forEach((item) => {
@@ -138,35 +151,46 @@ function reconcilePet(pets: PagePet[]): PagePet {
   // Rebuild from the first read's row order, then append rows only later reads saw.
   const first = pets[0];
   const used = new Set<string>();
-  first.rabies.forEach((row, index) => {
-    const key = vaccineKey(row, index);
-    const matched = pets.map((item) => matchVaccine(item.rabies, row, index)).filter((item): item is PageVaccine => Boolean(item));
-    pet.rabies.push(reconcileVaccine(matched.length ? matched : [row]));
-    used.add(key);
+  const reconcileList = (source: "rabies" | "otherVaccines") => {
+    const kept: PageVaccine[] = [];
+    const seen = new Set<string>();
+    const remember = (row: PageVaccine, index: number) => `${vaccineDisease(row)}|${row.dateGiven || ""}|${row.batch || ""}|${index}`;
+    first[source].forEach((row, index) => {
+      const matched = pets.map((item) => item[source].find((candidate) => vaccineDisease(candidate) === vaccineDisease(row) && ((candidate.dateGiven && candidate.dateGiven === row.dateGiven) || (candidate.batch && candidate.batch === row.batch) || candidate.row === row.row)) ?? null).filter((item): item is PageVaccine => Boolean(item));
+      const next = reconcileVaccine(matched.length ? matched : [row]);
+      if ((next.vaccineName || "").includes("/")) next.confidence = "low";
+      kept.push(next);
+      seen.add(remember(row, index));
+    });
+    pets.slice(1).forEach((item) => {
+      item[source].forEach((row, index) => {
+        if (kept.some((existing) => vaccineDisease(existing) === vaccineDisease(row) && (existing.dateGiven === row.dateGiven || existing.batch === row.batch))) return;
+        const keptRow = reconcileVaccine([row]);
+        keptRow.confidence = "low";
+        kept.push(keptRow);
+        seen.add(remember(row, index));
+      });
+    });
+    return kept;
+  };
+  pet.rabies = reconcileList("rabies");
+  pet.otherVaccines = reconcileList("otherVaccines");
+  const keptParasites: PageParasite[] = [];
+  first.parasites.forEach((row) => {
+    const matched = pets.map((item) => matchParasite(item.parasites, row)).filter((item): item is PageParasite => Boolean(item));
+    keptParasites.push(reconcileParasite(matched.length ? matched : [row]));
   });
   pets.slice(1).forEach((item) => {
-    item.rabies.forEach((row, index) => {
-      const key = vaccineKey(row, index);
-      if (used.has(key)) return;
-      if (pet.rabies.some((existing, existingIndex) => vaccineKey(existing, existingIndex) === key || rowLooksSame(existing, row))) return;
-      pet.rabies.push(reconcileVaccine([row]));
-      used.add(key);
+    item.parasites.forEach((row) => {
+      if (keptParasites.some((existing) => existing.kind === row.kind && (existing.date || "") === (row.date || ""))) return;
+      const kept = reconcileParasite([row]);
+      kept.confidence = "low";
+      keptParasites.push(kept);
     });
   });
-  const firstParasites = first.parasites;
-  firstParasites.forEach((row, index) => {
-    const key = parasiteKey(row, index);
-    const matched = pets.map((item) => item.parasites.find((candidate, candidateIndex) => parasiteKey(candidate, candidateIndex) === key) ?? null).filter((item): item is PageParasite => Boolean(item));
-    pet.parasites.push(reconcileParasite(matched.length ? matched : [row]));
-  });
-  pets.slice(1).forEach((item) => {
-    item.parasites.forEach((row, index) => {
-      const key = parasiteKey(row, index);
-      if (pet.parasites.some((existing, existingIndex) => parasiteKey(existing, existingIndex) === key)) return;
-      pet.parasites.push(reconcileParasite([row]));
-    });
-  });
+  pet.parasites = keptParasites;
   void rabiesRows;
+  void parasiteKey;
   return pet;
 }
 
@@ -181,6 +205,10 @@ export function reconcileFullReads(reads: PageRead[]): PageRead {
     if (group.length) pets.push(reconcilePet(group));
   }
   base.pets = pets;
+  for (const pet of pets) {
+    const marks = (pet as PagePet & { marks?: Record<string, Confidence> }).marks ?? {};
+    for (const [key, value] of Object.entries(marks)) base.fieldConfidence[key] = value;
+  }
   const keys = ["certificateNumber", "awbNumber", "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry", "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil", "permitPort"] as const;
   for (const key of keys) {
     const picked = pickCell(usable.map((page) => ({ value: page[key], confidence: page.fieldConfidence[key] ?? (page[key] ? "high" : "unreadable") })));
@@ -255,9 +283,15 @@ export function joinHalves(left: PageRead, right: PageRead): PageRead {
     for (const key of ["name", "microchip", "species", "breed", "sex", "dateOfBirth", "colour"] as const) {
       if (!target[key] && extra[key]) target[key] = extra[key];
     }
-    target.rabies.push(...extra.rabies);
-    target.otherVaccines.push(...extra.otherVaccines);
-    target.parasites.push(...extra.parasites);
+    for (const row of extra.rabies) {
+      if (!target.rabies.some((existing) => existing.dateGiven === row.dateGiven && existing.batch === row.batch)) target.rabies.push(row);
+    }
+    for (const row of extra.otherVaccines) {
+      if (!target.otherVaccines.some((existing) => (existing.disease || "") === (row.disease || "") && existing.dateGiven === row.dateGiven)) target.otherVaccines.push(row);
+    }
+    for (const row of extra.parasites) {
+      if (!target.parasites.some((existing) => existing.kind === row.kind && existing.date === row.date)) target.parasites.push(row);
+    }
     merged.pets.push(...offsetPets.slice(1));
   }
   for (const key of ["owner", "certificateNumber", "awbNumber"] as const) {
