@@ -132,8 +132,8 @@ test("a one-letter batch difference on the certificate only is reported against 
   const documents = cleanSet();
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB12X" })];
   const result = compareShipment({ destination: "AE", documents });
-  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource === "passport"));
-  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource === "CVS"));
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource?.includes("passport")));
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource?.includes("CVS")));
   assert.equal(result.outcome, "problems");
   assert.equal(result.summaryEn, "Problems found.");
 });

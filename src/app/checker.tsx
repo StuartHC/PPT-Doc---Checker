@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
 import { batchLooksLikeDate } from "@/lib/normalize";
+import { renderMessage } from "@/lib/message";
 import type { CheckResult, DocExtraction, DocRole, Finding } from "@/lib/types";
 
 type CheckSummary = {
@@ -752,18 +753,15 @@ function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: strin
   }
   return (
     <div className="closeups">
-      {item.pageId && (
-        <button type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${item.pageId}/closeup?field=${encodeURIComponent(item.field)}`)}>
-          <img className="page-img" src={`/api/checks/${checkId}/pages/${item.pageId}/closeup?field=${encodeURIComponent(item.field)}`} alt="" />
-          <span>{item.leftLabel ? sourceLabel(item.leftLabel, lang) : copy.certificateValue}</span>
+      {(item.pictures?.length ? item.pictures : [
+        item.pageId ? { pageId: item.pageId, label: item.leftLabel || "export certificate", field: item.field } : null,
+        item.earlierPageId ? { pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field } : null,
+      ].filter((picture): picture is { pageId: string; label: string; field: string } => Boolean(picture))).map((picture) => (
+        <button key={`${picture.pageId}-${picture.label}`} type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}`)}>
+          <img className="page-img" src={`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}`} alt="" />
+          <span>{sourceLabel(picture.label, lang)}</span>
         </button>
-      )}
-      {item.earlierPageId && (
-        <button type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${item.earlierPageId}/closeup?field=${encodeURIComponent(item.field)}`)}>
-          <img className="page-img" src={`/api/checks/${checkId}/pages/${item.earlierPageId}/closeup?field=${encodeURIComponent(item.field)}`} alt="" />
-          <span>{item.rightLabel ? sourceLabel(item.rightLabel, lang) : (item.earlierSource || copy.earlierValue)}</span>
-        </button>
-      )}
+      ))}
       <div>
         <p className="small">{copy.confirmEye}</p>
         {choices.map((value) => (
@@ -807,13 +805,13 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
                   </div>
                 )}
               </div>
-              <div className="muted small">{lang === "es" ? item.messageEs : item.messageEn}</div>
+              <div className="muted small">{renderMessage(lang === "es" ? item.messageEs : item.messageEn)}</div>
               {item.severity === "check" && (item.pageId || item.earlierPageId) && (
                 <EyeCheck item={item} checkId={checkId} copy={copy} lang={lang} />
               )}
             </>
           ) : (
-            <div>{lang === "es" ? item.messageEs : item.messageEn}</div>
+            <div>{renderMessage(lang === "es" ? item.messageEs : item.messageEn)}</div>
           )}
           {(item.certificateValue || item.earlierValue) && <div className="muted small">{copy.tapToCorrect}</div>}
         </button>

@@ -11,7 +11,9 @@ Rules:
 - List every character you find ambiguous, with the field name.
 - The page may be photographed sideways or upside down. Read the text in the orientation it was written.
 - A passport can list several rabies rows. Copy every rabies row you can see, including older ones. Return vaccine and parasite tables as rows in page order, with the table name and the row number starting at 1. Do not reorder rows.
-- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. The batch or lot is the code printed on the sticker, never the expiry date or expiry month. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
+- Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. Each sticker's batch belongs only to its own row. Never copy a batch from another row, even if the sticker is nearby. The batch or lot is the code printed on the sticker, never the expiry date or expiry month. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
+- Parasite treatments: return one entry per product. Each entry has the product name, strength, ingredients, maker and date together. Do not split ingredients, a repeated ADMINISTRADO line, or the same product into extra entries.
+- Set handwritten true if the values on this page are handwritten rather than printed or typed.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.
@@ -23,7 +25,7 @@ const SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: [
-    "readable", "orientation", "rotateNeeded", "spread", "docKind", "historical", "certificateNumber", "awbNumber",
+    "readable", "orientation", "rotateNeeded", "handwritten", "spread", "docKind", "historical", "certificateNumber", "awbNumber",
     "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
     "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
     "permitPort", "issueDate", "executionDate", "pets", "notes", "fieldConfidence", "ambiguous", "regions",
@@ -32,6 +34,7 @@ const SCHEMA = {
     readable: { type: "boolean" },
     orientation: { type: "string", enum: ["upright", "rotated", "unknown"] },
     rotateNeeded: { type: "integer", enum: [0, 90, 180, 270] },
+    handwritten: { type: "boolean" },
     spread: { type: "boolean" },
     docKind: { type: "string" },
     historical: { type: "boolean" },
@@ -314,7 +317,7 @@ export async function startDeferredRead(args: {
   }
   const rotation = args.rotation ?? 0;
   const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
-  const image = await shrinkForModel(jpeg);
+  const image = await shrinkForModel(jpeg, args.roleHint);
   const prompt = [
     `Staff filed this upload as: ${args.roleHint}.`,
     `File name: ${args.filename}. Page ${args.pageNumber}.`,
@@ -586,6 +589,7 @@ function normalizePage(
     readable: raw.readable !== false,
     orientation: raw.orientation === "rotated" || raw.orientation === "upright" ? raw.orientation : "unknown",
     rotateNeeded: raw.rotateNeeded === 90 || raw.rotateNeeded === 180 || raw.rotateNeeded === 270 ? raw.rotateNeeded : 0,
+    handwritten: raw.handwritten === true,
     spread: raw.spread === true,
     docKind: typeof raw.docKind === "string" ? raw.docKind : "unknown",
     historical: raw.historical === true,

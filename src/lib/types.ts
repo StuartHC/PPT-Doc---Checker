@@ -24,6 +24,7 @@ export interface Seen {
   workedOut?: boolean;
   reads?: string[];
   agreed?: boolean;
+  handwritten?: boolean;
 }
 
 export interface VaccineRow {
@@ -89,6 +90,7 @@ export interface PageRead {
   readable: boolean;
   orientation: "upright" | "rotated" | "unknown";
   rotateNeeded?: 0 | 90 | 180 | 270;
+  handwritten?: boolean;
   spread?: boolean;
   docKind: string;
   historical: boolean;
@@ -180,6 +182,7 @@ export interface Finding {
   earlierFieldPath?: string;
   leftLabel?: string;
   rightLabel?: string;
+  pictures?: { pageId: string; label: string; field: string }[];
   region?: FieldRegion;
   earlierRegion?: FieldRegion;
 }

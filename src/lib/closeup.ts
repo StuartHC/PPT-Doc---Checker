@@ -12,6 +12,10 @@ export function pickCloseupRegion(regions: FieldRegion[] | undefined, field: str
   const needle = field.toLowerCase().trim();
   const exact = regions.find((item) => item.field.toLowerCase().trim() === needle);
   if (usable(exact)) return exact!;
+  if (needle.includes("valid until") || needle.includes("valid-until")) {
+    const rowBox = regions.find((item) => /rabies date|rabies row|rabies$/.test(item.field.toLowerCase()));
+    if (usable(rowBox)) return rowBox!;
+  }
   const kind = needle.includes("internal") ? "internal" : needle.includes("external") ? "external" : "";
   const specific = regions.find((item) => {
     const name = item.field.toLowerCase();

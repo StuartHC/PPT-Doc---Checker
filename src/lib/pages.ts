@@ -172,16 +172,7 @@ export async function cropEnlarge(
     .extract({ left, top, width: cropWidth, height: cropHeight })
     .jpeg({ quality: 88 })
     .toBuffer();
-  if (!box || (box.w >= 0.98 && box.h >= 0.98)) {
-    return sharp(cropped).resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false }).jpeg({ quality: 88 }).toBuffer();
-  }
-  const markLeft = Math.max(0, Math.round(box.x * width) - left);
-  const markTop = Math.max(0, Math.round(box.y * height) - top);
-  const markWidth = Math.max(2, Math.min(cropWidth - markLeft, Math.round(box.w * width)));
-  const markHeight = Math.max(2, Math.min(cropHeight - markTop, Math.round(box.h * height)));
-  const highlight = Buffer.from(`<svg width="${cropWidth}" height="${cropHeight}"><rect x="${markLeft}" y="${markTop}" width="${markWidth}" height="${markHeight}" fill="none" stroke="#d21f1f" stroke-width="4"/></svg>`);
   return sharp(cropped)
-    .composite([{ input: highlight, left: 0, top: 0 }])
     .resize({ width: Math.min(1800, cropWidth * 2), withoutEnlargement: false })
     .jpeg({ quality: 88 })
     .toBuffer();
@@ -200,12 +191,16 @@ export function defaultCriticalBoxes(): { field: string; x: number; y: number; w
   ];
 }
 
-export async function shrinkForModel(jpeg: Buffer): Promise<Buffer> {
+export async function shrinkForModel(jpeg: Buffer, roleHint = ""): Promise<Buffer> {
   const meta = await sharp(jpeg).metadata();
   const longEdge = Math.max(meta.width ?? 0, meta.height ?? 0);
-  if (jpeg.length <= 1_200_000 && longEdge <= 1600) return jpeg;
+  const passport = roleHint === "passport";
+  const maxEdge = passport ? 1100 : 1600;
+  const quality = passport ? 68 : 78;
+  if (!passport && jpeg.length <= 1_200_000 && longEdge <= maxEdge) return jpeg;
+  if (passport && longEdge <= maxEdge && jpeg.length <= 700_000) return jpeg;
   return sharp(jpeg)
-    .resize({ width: 1600, height: 1600, fit: "inside", withoutEnlargement: true })
-    .jpeg({ quality: 78 })
+    .resize({ width: maxEdge, height: maxEdge, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality })
     .toBuffer();
 }

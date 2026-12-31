@@ -445,4 +445,67 @@ test("a matching set is green with only warnings after uncertain values are conf
   assert.equal(result.findings.some((item) => item.severity === "problem" || item.severity === "check" || item.severity === "unreadable"), false);
 });
 
+test("a handwritten chip misread and a ten-year date error stay check by eye", () => {
+  const documents = cleanSet();
+  const cvs = documents.find((item) => item.role === "cvs")!;
+  cvs.pets[0].microchip = { ...S("900111222333466", "cvs", "high"), pageId: "cvs-page" };
+  cvs.pets[0].rabies[0].dateGiven = S("01/12/2016", "cvs", "high");
+  cvs.pets[0].rabies[0].validUntil = S("01/12/2017", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+  assert.notEqual(result.outcome, "problems");
+  const chip = result.findings.find((item) => item.field === "microchip");
+  assert.equal(chip?.severity, "check");
+  assert.match(chip?.messageEn ?? "", /two digits/);
+  assert.match(chip?.messageEn ?? "", /Check this by eye/);
+  assert.ok(chip?.pageId || chip?.earlierPageId || chip?.pictures?.length);
+  assert.ok(result.findings.some((item) => (item.field === "rabies date" || item.field === "rabies valid until") && item.severity === "check"));
+});
+
+test("one rabies field lists every paper once", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB99", "passport", "high");
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = S("AB88", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.filter((item) => item.field === "rabies batch").length, 1);
+});
+
+test("a contained owner name is not an item", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.consignee = S("Alex Rivera Cole", "export_certificate");
+  documents.find((item) => item.role === "awb")!.consignee = S("Alex Rivera", "awb");
+  documents.find((item) => item.role === "cvs")!.owner = S("Alex Rivera Cole", "cvs");
+  documents.find((item) => item.role === "passport")!.owner = S("Alex Rivera Cole", "passport");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "consignee"), false);
+});
+
+test("every finding sentence starts with a capital letter", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].microchip = S("900111222333466", "cvs", "high");
+  documents.find((item) => item.role === "passport")!.pets[0].breed = S("Beagle", "passport", "medium");
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].dateGiven = S("01/12/2016", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.ok(result.findings.length > 0);
+  for (const item of result.findings) {
+    for (const message of [item.messageEn, item.messageEs]) {
+      const sentences = message.split(/(?<=[.!?])\s+/);
+      assert.ok(sentences.every((sentence) => /^[A-ZÁÉÍÓÚÑ0-9]/.test(sentence)), message);
+    }
+  }
+});
+
+test("split certificate parasite lines become one dated entry", () => {
+  const documents = cleanSet();
+  const cert = documents.find((item) => item.role === "export_certificate")!;
+  cert.pets[0].parasites = [
+    { kind: "internal", date: S("10/12/2026", "export_certificate"), product: S("Prazovet 12.5/125 mg", "export_certificate"), manufacturer: S("Maker", "export_certificate") },
+    { kind: "internal", date: S(null, "export_certificate"), product: S("praziquantel", "export_certificate"), manufacturer: S(null, "export_certificate") },
+    { kind: "internal", date: S("10/12/2026", "export_certificate"), product: S("ADMINISTRADO", "export_certificate"), manufacturer: S(null, "export_certificate") },
+    { kind: "external", date: S("10/12/2026", "export_certificate"), product: S("Frontline", "export_certificate"), manufacturer: S("Maker", "export_certificate") },
+  ];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => /parasite treatment on the export certificate could not be read confidently/.test(item.messageEn)), false);
+});
+
 void (null as unknown as PageRead);
