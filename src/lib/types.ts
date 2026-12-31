@@ -183,7 +183,8 @@ export interface Finding {
   earlierFieldPath?: string;
   leftLabel?: string;
   rightLabel?: string;
-  pictures?: { pageId: string; label: string; field: string }[];
+  pictures?: { pageId: string; label: string; field: string; date?: string }[];
+  paperValues?: { paper: string; value: string }[];
   region?: FieldRegion;
   earlierRegion?: FieldRegion;
 }

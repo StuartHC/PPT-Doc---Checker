@@ -589,4 +589,40 @@ test("the same passport batch on two dated rows is marked low", () => {
   assert.equal(extraction.pets[0]?.rabies[1]?.batch.confidence, "low");
 });
 
+test("a certificate chip missing one digit is a problem when the permit and passport agree", () => {
+  const documents = cleanSet({ exportPet: { microchip: "90011122233344" } });
+  const result = compareShipment({ destination: "AE", documents });
+  const chip = result.findings.find((item) => item.field === "microchip");
+  assert.equal(chip?.severity, "problem");
+  assert.equal(chip?.paperValues?.some((paper) => paper.paper === "CVS"), true);
+  assert.equal(chip?.paperValues?.some((paper) => paper.paper === "Import permit"), true);
+});
+
+test("a certificate batch one letter off is a problem when passport and CVS agree at high confidence", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB13" })];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.find((item) => item.field === "rabies batch")?.severity, "problem");
+});
+
+test("a certificate batch one letter off stays check by eye when the passport side is medium", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB13" })];
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB12", "passport", "medium");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.find((item) => item.field === "rabies batch")?.severity, "check");
+  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+});
+
+test("a low CVS parasite date is check by eye with the product and date", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "internal parasite treatment" || finding.field === "internal parasite date");
+  assert.equal(item?.severity, "check");
+  assert.match(item?.messageEn ?? "", /Likely misread year/);
+  assert.match(item?.earlierValue ?? "", /10\/12\/2016/);
+  assert.ok(item?.earlierPageId || item?.pageId || item?.pictures?.length || item?.earlierValue);
+});
+
 void (null as unknown as PageRead);

@@ -22,7 +22,7 @@ export async function GET(
   const pages = await listPages(id);
   const page = pages.find((item) => item.id === pageId);
   const read = page?.extraction_json as PageRead | null;
-  const region = pickCloseupRegion(read?.regions, field);
+  const region = pickCloseupRegion(read?.regions, field, url.searchParams.get("date"));
   const turn = displayTurn(page?.read_rotation, read);
   const shown = await renderCloseup(image, region, turn);
   return new Response(new Uint8Array(shown), {
