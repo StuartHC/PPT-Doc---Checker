@@ -31,6 +31,11 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
        where check_id = $1`,
       [id],
     );
+    await sql(
+      `update pages set read_status = 'hold'
+       where check_id = $1 and document_id in (select id from documents where check_id = $1 and role = 'passport')`,
+      [id],
+    );
     await sql(`update checks set route_504s = 0 where id = $1`, [id]);
     await sql(
       `update documents set read_status = 'pending', extraction_json = null, error = null where check_id = $1`,

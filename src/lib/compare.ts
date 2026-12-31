@@ -19,6 +19,7 @@ import {
   sameText,
   batchLooksLikeDate,
 } from "./normalize";
+import { acceptDate } from "./validate";
 import { looksLikeBreed } from "./verify";
 import {
   sexGroup,
@@ -2164,7 +2165,9 @@ function prepareDocuments(documents: DocExtraction[]): DocExtraction[] {
       }
     }
   }
+  expandDocumentDates(prepared);
   flagImplausibleDates(prepared, departure);
+  clearFarCvsDates(prepared, departure);
   for (const doc of prepared) {
     if (doc.role === "export_certificate") continue;
     for (const pet of doc.pets) flagSharedBatches([...pet.rabies, ...pet.otherVaccines]);
@@ -2254,6 +2257,54 @@ function flagSeenDate(seenValue: Seen, anchors: string[], peers: Seen[], departu
   if (peerMatch) {
     seenValue.confidence = "low";
     seenValue.implausible = true;
+  }
+}
+
+function expandSeenDate(seenValue: Seen) {
+  if (!seenValue.value) return;
+  const accepted = acceptDate(seenValue.value);
+  if (!accepted.unread && accepted.value) seenValue.value = accepted.value;
+}
+
+function expandDocumentDates(documents: DocExtraction[]) {
+  for (const doc of documents) {
+    expandSeenDate(doc.departureDate);
+    expandSeenDate(doc.arrivalDate);
+    expandSeenDate(doc.permitValidFrom);
+    expandSeenDate(doc.permitValidUntil);
+    for (const pet of doc.pets) {
+      expandSeenDate(pet.dateOfBirth);
+      for (const row of [...pet.rabies, ...pet.otherVaccines]) {
+        expandSeenDate(row.dateGiven);
+        expandSeenDate(row.validUntil);
+      }
+      for (const row of pet.parasites) expandSeenDate(row.date);
+    }
+  }
+}
+
+function clearFarCvsDates(documents: DocExtraction[], departure: string | null) {
+  if (!departure) return;
+  const departureYear = Number(departure.slice(0, 4));
+  if (!departureYear) return;
+  const clear = (seenValue: Seen) => {
+    const iso = parseDate(seenValue.value);
+    if (!iso) return;
+    const year = Number(iso.slice(0, 4));
+    if (year >= departureYear - 3 && year <= departureYear + 2) return;
+    seenValue.value = null;
+    seenValue.confidence = "unreadable";
+    seenValue.implausible = true;
+  };
+  for (const doc of documents) {
+    if (doc.role !== "cvs") continue;
+    for (const pet of doc.pets) {
+      for (const row of [...pet.rabies, ...pet.otherVaccines]) {
+        clear(row.dateGiven);
+        clear(row.validUntil);
+      }
+      for (const row of pet.parasites) clear(row.date);
+    }
   }
 }
 
@@ -2385,7 +2436,7 @@ function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[
     const printedSupport = involved.some((seenValue) => seenValue.value !== item.certificateValue && !seenValue.handwritten && seenValue.documentRole !== "cvs" && seenValue.confidence === "high" && seenValue.agreed !== false && !seenValue.implausible);
     const certificate = involved.find((seenValue) => seenValue.documentRole === "export_certificate" && seenValue.value === item.certificateValue);
     const certificateOk = !certificate || !certificate.implausible;
-    const internal = /certificate shows two different|has \d+ digits|same vaccine/i.test(item.messageEn);
+    const internal = /certificate shows two different|has \d+ digits|same vaccine|outside the 14 days before departure/i.test(item.messageEn);
     if (internal || (printedSupport && certificateOk)) return item;
     const messageEn = /check this by eye/i.test(item.messageEn) ? item.messageEn : item.messageEn.replace(/^([^:]+:\s*)?/, (lead) => `${lead}Check this by eye. `);
     return { ...item, severity: "check" as const, messageEn: sentence(messageEn), pictures: item.pictures ?? pictureList({ ...item, severity: "check" }) };

@@ -94,6 +94,10 @@ const en = {
   tapToCorrect: "Tap to correct this value",
   resultPending: "Upload the earlier papers and the certificate, then check the certificate to see the result.",
   resultUnread: "Some pages still need to be read before the certificate can be checked.",
+  passportPickHint: "Tap the pages with the owner, microchip and rabies details. Only those pages are read.",
+  passportPick: "Read the selected passport pages",
+  passportPickNeed: "Pick at least one passport page.",
+  statusPick: "Pick pages",
 };
 
 const es: typeof en = {
@@ -190,6 +194,10 @@ const es: typeof en = {
   tapToCorrect: "Toque para corregir este valor",
   resultPending: "Suba los papeles anteriores y el certificado, y luego compruebe el certificado para ver el resultado.",
   resultUnread: "Todavía faltan páginas por leer antes de revisar el certificado.",
+  passportPickHint: "Toque las páginas con el propietario, el microchip y la rabia. Solo se leen esas páginas.",
+  passportPick: "Leer las páginas elegidas del pasaporte",
+  passportPickNeed: "Elija al menos una página del pasaporte.",
+  statusPick: "Elija páginas",
 };
 
 export function t(lang: Lang) {

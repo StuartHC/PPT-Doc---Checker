@@ -22,8 +22,11 @@ export function acceptDate(value: string | null | undefined): { value: string | 
   const iso = parseDate(value);
   if (!iso) return { value: null, unread: true };
   const text = value.trim();
-  const short = text.match(/^(\d{1,2})([\/.\-])(\d{1,2})\2(\d{2})$/);
-  if (short) return { value: `${short[1].padStart(2, "0")}/${short[3].padStart(2, "0")}/20${short[4]}`, unread: false };
+  const twoDigit = /(?:^|[\/.\-\s])\d{2}$/.test(text) || /\d{1,2}[\/.\-]\d{1,2}[\/.\-]\d{2}(?:\D|$)/.test(text);
+  if (twoDigit) {
+    const [year, month, day] = iso.split("-");
+    return { value: `${day}/${month}/${year}`, unread: false };
+  }
   return { value: text, unread: false };
 }
 

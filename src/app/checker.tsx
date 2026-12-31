@@ -46,6 +46,7 @@ type PageInfo = {
   read_completion_tokens: number | null;
   read_rotation?: number | null;
   read_started_ms?: number | null;
+  pick_suggested?: boolean | null;
   attempt_log?: { reason: string; durationMs: number; phase?: string; kind?: string; source?: string; at?: number }[] | null;
   first_json?: unknown;
   second_json?: unknown;
@@ -89,6 +90,8 @@ export function Checker({ checkId }: { checkId?: string }) {
   const readLoop = useRef(false);
   const readAgain = useRef(false);
   const pendingRoute504 = useRef(0);
+  const [pickedPages, setPickedPages] = useState<string[]>([]);
+  const pickedReady = useRef("");
 
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
@@ -130,6 +133,13 @@ export function Checker({ checkId }: { checkId?: string }) {
     const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status))
       || data.documents.some((doc) => doc.read_status === "pending" || doc.read_status === "preparing");
     if (unfinished && readerReady && !readLoop.current) void readAll(false);
+    const hold = data.pages.filter((page) => page.read_status === "hold");
+    const holdKey = hold.map((page) => page.id).join(",");
+    if (holdKey && pickedReady.current !== holdKey) {
+      pickedReady.current = holdKey;
+      setPickedPages(hold.filter((page) => page.pick_suggested !== false).map((page) => page.id));
+    }
+    if (!holdKey) pickedReady.current = "";
   }
 
   function toggleLang() {
@@ -170,11 +180,39 @@ export function Checker({ checkId }: { checkId?: string }) {
         failures.push(`${file.name} ${reason}`);
       }
       await refreshDetail(checkId);
+      await preparePages();
       if (readerReady) void readAll(false);
     }
     setBusy("");
     if (failures.length) setError(failures.join(" "));
-    else if (readerReady) await readAll(false);
+    else {
+      await preparePages();
+      if (readerReady) await readAll(false);
+    }
+  }
+
+  async function preparePages() {
+    if (!checkId) return;
+    let guard = 0;
+    while (guard < 120) {
+      guard += 1;
+      setBusy(copy.preparing);
+      const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
+      const prep = await prepared.json().catch(() => ({}));
+      if (prepared.status === 504 || prepared.status === 502) {
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        continue;
+      }
+      if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
+      if (!prep.done) {
+        setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
+        await refreshDetail(checkId);
+        continue;
+      }
+      break;
+    }
+    await refreshDetail(checkId);
+    setBusy("");
   }
 
   async function uploadOne(
@@ -495,6 +533,37 @@ export function Checker({ checkId }: { checkId?: string }) {
                   }}
                 />
               ))}
+              {detail.pages.some((page) => page.read_status === "hold") && (
+                <PassportPicker
+                  checkId={checkId}
+                  pages={detail.pages.filter((page) => {
+                    const doc = detail.documents.find((item) => item.id === page.document_id);
+                    return doc?.role === "passport" && page.read_status === "hold";
+                  })}
+                  picked={pickedPages}
+                  copy={copy}
+                  onToggle={(pageId) => setPickedPages((current) => current.includes(pageId) ? current.filter((id) => id !== pageId) : [...current, pageId])}
+                  onConfirm={async () => {
+                    if (!pickedPages.length) {
+                      setError(copy.passportPickNeed);
+                      return;
+                    }
+                    setError("");
+                    const res = await fetch(`/api/checks/${checkId}/passport-pages`, {
+                      method: "POST",
+                      headers: { "content-type": "application/json" },
+                      body: JSON.stringify({ pageIds: pickedPages }),
+                    });
+                    const data = await res.json().catch(() => ({}));
+                    if (!res.ok) {
+                      setError(data.error || copy.passportPickNeed);
+                      return;
+                    }
+                    await refreshDetail(checkId);
+                    if (readerReady) await readAll(false);
+                  }}
+                />
+              )}
               <div style={{ marginTop: 14 }}>
                 <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
                   {busy ? copy.reading : pending || canRetryRead ? copy.retry : copy.read}
@@ -601,6 +670,35 @@ function OutcomePill({ outcome, copy }: { outcome: string | null; copy: ReturnTy
   return <span className="pill">{copy.open}</span>;
 }
 
+function PassportPicker(props: {
+  checkId: string;
+  pages: PageInfo[];
+  picked: string[];
+  copy: ReturnType<typeof t>;
+  onToggle: (pageId: string) => void;
+  onConfirm: () => void;
+}) {
+  return (
+    <div style={{ marginTop: 14 }}>
+      <p className="small">{props.copy.passportPickHint}</p>
+      <div className="page-pick">
+        {props.pages.map((page) => {
+          const picked = props.picked.includes(page.id);
+          return (
+            <button key={page.id} type="button" className={picked ? "picked" : ""} aria-pressed={picked} onClick={() => props.onToggle(page.id)}>
+              <img src={`/api/checks/${props.checkId}/pages/${page.id}`} alt={`${props.copy.page} ${page.page_number}`} />
+              {props.copy.page} {page.page_number}
+            </button>
+          );
+        })}
+      </div>
+      <div style={{ marginTop: 10 }}>
+        <button className="primary" type="button" onClick={() => props.onConfirm()}>{props.copy.passportPick}</button>
+      </div>
+    </div>
+  );
+}
+
 function UploadSlot(props: {
   label: string;
   hint: string;
@@ -622,7 +720,7 @@ function UploadSlot(props: {
         const pages = props.pages.filter((page) => page.document_id === doc.id);
         return (
           <div className="spread" key={doc.id} style={{ marginTop: 8 }}>
-            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {emptyRead(doc) ? props.copy.statusEmpty : statusLabel(doc.read_status, props.copy)}</span>
+            <span className="small">{doc.filename} · {roleLabel(doc.role, props.lang)} · {pages.length === 1 ? `1 ${props.copy.pageOne}` : `${pages.length} ${props.copy.pages}`} · {pages.some((page) => page.read_status === "hold") ? props.copy.statusPick : emptyRead(doc) ? props.copy.statusEmpty : statusLabel(doc.read_status, props.copy)}</span>
             <button className="ghost" type="button" onClick={() => props.onRemove(doc.id)}>{props.copy.remove}</button>
           </div>
         );

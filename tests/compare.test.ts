@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareShipment } from "../src/lib/compare";
+import { compareShipment, markReadings } from "../src/lib/compare";
 import { parseDate, normalizeChip } from "../src/lib/normalize";
 import { pageFromText } from "../src/lib/text-extract";
 import { cleanSet, doc, pet, rabies, S } from "./helpers";
@@ -100,6 +100,7 @@ test("dates and chips normalise", () => {
   assert.equal(parseDate("04 DEC 2026"), "2026-12-04");
   assert.equal(parseDate("22/12/2026"), "2026-12-22");
   assert.equal(parseDate("26/11/26"), "2026-11-26");
+  assert.equal(parseDate("14/12/26"), "2026-12-14");
   assert.equal(normalizeChip("900 111 222 333 444"), "900111222333444");
 });
 
@@ -169,6 +170,50 @@ test("a failed certificate page does not become a missing vaccination problem", 
   });
   assert.equal(result.findings.some((item) => /does not show a .* vaccination/.test(item.messageEn)), false);
   assert.ok(result.findings.some((item) => item.field === "vaccinations" && item.severity === "unreadable"));
+});
+
+test("a two-digit CVS year is expanded before comparison", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].dateGiven = S("01/12/26", "cvs", "high");
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].validUntil = S("01/12/27", "cvs", "high");
+  const marked = markReadings(documents).find((item) => item.role === "cvs")!;
+  assert.equal(marked.pets[0].rabies[0].dateGiven.value, "01/12/2026");
+  assert.equal(marked.pets[0].rabies[0].validUntil.value, "01/12/2027");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+});
+
+test("a low-confidence CVS batch that differs from the agreeing papers is not a problem", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = S("ZZ99", "cvs", "low");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "rabies batch" && /CVS/.test(finding.messageEn + (finding.earlierSource ?? "")));
+  assert.ok(item);
+  assert.notEqual(item?.severity, "problem");
+});
+
+test("the UAE parasite window is 14 days before departure", () => {
+  const inside = cleanSet();
+  for (const role of ["awb", "export_certificate"] as const) {
+    inside.find((item) => item.role === role)!.departureDate = S("30/12/2026", role);
+  }
+  for (const role of ["passport", "cvs", "export_certificate"] as const) {
+    inside.find((item) => item.role === role)!.pets[0].parasites[0].date = S("16/12/2026", role);
+    inside.find((item) => item.role === role)!.pets[0].parasites[1].date = S("16/12/2026", role);
+  }
+  const ok = compareShipment({ destination: "AE", documents: inside });
+  assert.equal(ok.findings.some((item) => /outside the 14 days/.test(item.messageEn)), false);
+
+  const outside = cleanSet();
+  for (const role of ["awb", "export_certificate"] as const) {
+    outside.find((item) => item.role === role)!.departureDate = S("30/12/2026", role);
+  }
+  for (const role of ["passport", "cvs", "export_certificate"] as const) {
+    outside.find((item) => item.role === role)!.pets[0].parasites[0].date = S("14/12/2026", role);
+    outside.find((item) => item.role === role)!.pets[0].parasites[1].date = S("14/12/2026", role);
+  }
+  const flagged = compareShipment({ destination: "AE", documents: outside });
+  assert.equal(flagged.findings.some((item) => item.field === "internal parasite treatment" && item.severity === "problem" && /outside the 14 days/.test(item.messageEn)), true);
 });
 
 test("an unread export certificate cannot be treated as a missing vaccine", () => {

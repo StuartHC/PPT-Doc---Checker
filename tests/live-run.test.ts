@@ -459,7 +459,7 @@ test("a handwritten chip misread and a ten-year date error stay check by eye", (
   assert.match(chip?.messageEn ?? "", /two digits/);
   assert.match(chip?.messageEn ?? "", /Check this by eye/);
   assert.ok(chip?.pageId || chip?.earlierPageId || chip?.pictures?.length);
-  assert.ok(result.findings.some((item) => (item.field === "rabies date" || item.field === "rabies valid until") && item.severity === "check"));
+  assert.ok(result.findings.some((item) => (item.field === "rabies date" || item.field === "rabies valid until" || item.field === "rabies") && item.severity === "unreadable"));
 });
 
 test("one rabies field lists every paper once", () => {
@@ -533,9 +533,10 @@ test("misread-year dates are marked low on every date of that paper", () => {
   cvs.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high");
   cvs.pets[0].otherVaccines[0].dateGiven = S("01/12/2016", "cvs", "high");
   const marked = markReadings(documents).find((item) => item.role === "cvs")!;
-  assert.equal(marked.pets[0].rabies[0].dateGiven.confidence, "low");
-  assert.equal(marked.pets[0].otherVaccines[0].dateGiven.confidence, "low");
-  assert.equal(marked.pets[0].parasites[0].date.confidence, "low");
+  assert.equal(marked.pets[0].rabies[0].dateGiven.confidence, "unreadable");
+  assert.equal(marked.pets[0].rabies[0].dateGiven.value, null);
+  assert.equal(marked.pets[0].otherVaccines[0].dateGiven.confidence, "unreadable");
+  assert.equal(marked.pets[0].parasites[0].date.confidence, "unreadable");
 });
 
 test("a date ten years early on the CVS is a likely misread, not a problem", () => {
@@ -547,7 +548,8 @@ test("a date ten years early on the CVS is a likely misread, not a problem", () 
   cvs.pets[0].otherVaccines[0].dateGiven = S("01/12/2016", "cvs", "high");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.findings.some((item) => item.severity === "problem"), false);
-  assert.ok(result.findings.some((item) => /Likely misread year/.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => item.severity === "unreadable"));
+  assert.equal(result.findings.some((item) => /2016/.test(item.messageEn) || /2016/.test(item.earlierValue ?? "")), false);
 });
 
 test("a merged rabies date lists each paper once with its own value", () => {
@@ -556,11 +558,9 @@ test("a merged rabies date lists each paper once with its own value", () => {
   documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].dateGiven = S("04/12/2016", "cvs", "high");
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies[0].dateGiven = S("04/12/2026", "export_certificate", "high");
   const result = compareShipment({ destination: "AE", documents });
-  const item = result.findings.find((finding) => finding.field === "rabies date");
-  assert.equal((item?.messageEn.match(/Passport:/g) ?? []).length, 1);
-  assert.match(item?.messageEn ?? "", /Passport: 04 DEC 2026/);
-  assert.match(item?.messageEn ?? "", /CVS: 04\/12\/2016/);
-  assert.equal(/Passport and CVS/.test(item?.messageEn ?? ""), false);
+  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+  assert.equal(result.findings.some((item) => /04\/12\/2016/.test(item.messageEn) || /04\/12\/2016/.test(item.earlierValue ?? "")), false);
+  assert.ok(result.findings.some((item) => item.severity === "unreadable" && /rabies/i.test(item.field)));
 });
 
 test("the same passport batch on two dated rows is marked low", () => {
@@ -627,17 +627,13 @@ test("a certificate batch one letter off stays check by eye when the passport si
   assert.equal(result.findings.some((item) => item.field === "rabies batch" && /Passport: AB12 \(unsure reading\)/.test(item.messageEn)), true);
 });
 
-test("a low CVS parasite date is check by eye with the product and date", () => {
+test("a CVS parasite date far from the departure year is unread", () => {
   const documents = cleanSet();
   documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high");
   const result = compareShipment({ destination: "AE", documents });
   const item = result.findings.find((finding) => finding.field === "internal parasite treatment" || finding.field === "internal parasite date");
-  assert.equal(item?.severity, "check");
-  assert.match(item?.messageEn ?? "", /Likely misread year/);
-  assert.match(item?.earlierValue ?? "", /10\/12\/2016/);
-  assert.match(item?.paperValues?.map((paper) => paper.value).join(" ") ?? "", /10\/12\/2016/);
-  assert.equal(item?.confirmValues?.includes("10/12/2016"), true);
-  assert.equal((item?.confirmValues ?? []).some((value) => value.includes(";")), false);
+  assert.equal(item?.severity, "unreadable");
+  assert.equal(result.findings.some((finding) => finding.severity === "problem" && /parasite/.test(finding.field)), false);
 });
 
 test("a certificate with a short chip and a one-letter batch stays one pet and reports both problems", () => {
