@@ -45,6 +45,7 @@ type PageInfo = {
   read_completion_tokens: number | null;
   read_rotation?: number | null;
   read_started_ms?: number | null;
+  attempt_log?: { reason: string; durationMs: number; phase?: string }[] | null;
   first_json?: unknown;
   second_json?: unknown;
   third_json?: unknown;
@@ -480,6 +481,7 @@ export function Checker({ checkId }: { checkId?: string }) {
 
           <details className="review-box">
             <summary>{copy.technical}</summary>
+            <p className="small">{attemptSummary(detail.pages)}</p>
             {detail.pages.map((page) => {
               const doc = detail.documents.find((item) => item.id === page.document_id);
               return (
@@ -648,6 +650,21 @@ function correctionPath(finding: Finding): string | null {
   if (finding.field === "destination airport" || finding.field === "destination") return "destinationAirport";
   if (finding.field === "certificate number") return "certificateNumber";
   return null;
+}
+
+function attemptSummary(pages: PageInfo[]): string {
+  const counts = new Map<string, number>();
+  let duration = 0;
+  let attempts = 0;
+  for (const page of pages) {
+    for (const entry of page.attempt_log ?? []) {
+      counts.set(entry.reason, (counts.get(entry.reason) ?? 0) + 1);
+      duration += entry.durationMs;
+      attempts += 1;
+    }
+  }
+  if (!attempts) return "No reader attempts logged yet.";
+  return `Reader attempts: ${attempts}. ${[...counts.entries()].map(([reason, count]) => `${reason} ${count}`).join(", ")}. Total ${duration} ms.`;
 }
 
 function pageHasFields(page: PageInfo): boolean {

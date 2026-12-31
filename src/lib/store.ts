@@ -57,6 +57,7 @@ export interface PageRow {
   read_http_status: number | null;
   read_error_type: string | null;
   spread?: boolean;
+  attempt_log?: { reason: string; durationMs: number; phase?: string }[];
   read_started_ms?: number | null;
   read_rotation?: number | null;
 }
@@ -125,7 +126,7 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
             read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
-            read_rotation, first_json, second_json, third_json, spread, read_started_ms
+            read_rotation, first_json, second_json, third_json, spread, read_started_ms, attempt_log
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -514,6 +515,7 @@ async function loadReadPages(checkId: string): Promise<ReadPage[]> {
 
 async function startOne(page: ReadPage) {
   const started = Date.now();
+  if (page.deferred_id) return;
   try {
     const siblingText = page.role === "permit" || page.role === "awb"
       ? (await sql<{ text_layer: string | null }>(
@@ -542,7 +544,18 @@ async function startOne(page: ReadPage) {
 }
 
 async function startFullRead(page: ReadPage, phase: "first" | "second" | "third") {
-  const upright = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
+  let upright = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
+  if (phase === "second" && page.first_json?.regions?.length) {
+    const keys = page.first_json.regions.filter((region) => /microchip|batch|date|breed|valid/i.test(region.field));
+    if (keys.length) {
+      const x = Math.max(0, Math.min(...keys.map((region) => region.x)) - 0.04);
+      const y = Math.max(0, Math.min(...keys.map((region) => region.y)) - 0.04);
+      const right = Math.min(1, Math.max(...keys.map((region) => region.x + region.w)) + 0.04);
+      const bottom = Math.min(1, Math.max(...keys.map((region) => region.y + region.h)) + 0.04);
+      const { cropEnlarge } = await import("./pages");
+      upright = await cropEnlarge(upright, { x, y, w: right - x, h: bottom - y });
+    }
+  }
   const calls = page.spread ? 2 : 1;
   if (!(await canCall(page, calls))) {
     await finishUncertain(page);
@@ -628,8 +641,15 @@ async function pollOne(page: ReadPage) {
       documentId: page.document_id,
     });
     if (!polled.ready) {
+      await noteAttempt(page, polled.httpStatus === 0 ? "poll timeout" : polled.httpStatus === 504 ? "504" : "poll pending", Date.now() - started);
       await sql(`update pages set read_http_status = $2 where id = $1`, [page.id, polled.httpStatus || page.read_http_status]);
-      if (stuckFor > stuckLimit()) await restartOrFail(page);
+      if (stuckFor > stuckLimit()) {
+        await noteAttempt(page, "still pending", stuckFor);
+        await sql(
+          `update pages set read_status = 'error', read_error_type = 'stuck', error = 'The reader job stayed unfinished. The same job was kept and no new job was started.' where id = $1`,
+          [page.id],
+        );
+      }
       return;
     }
     let pageRead = sanitizePage(polled.page);
@@ -701,8 +721,16 @@ async function pollOne(page: ReadPage) {
     const reads = [page.first_json, page.second_json, merged].filter((item): item is PageRead => Boolean(item));
     await saveRead(page, reconcileFullReads(reads), started, polled.promptTokens, polled.completionTokens);
   } catch (error) {
+    const status = error && typeof error === "object" && "httpStatus" in error ? Number((error as { httpStatus?: number }).httpStatus ?? 0) : 0;
+    await noteAttempt(page, status === 504 ? "504" : status === 0 ? "poll timeout" : "other", Date.now() - started);
+    if (page.deferred_id && status !== 404) return;
     await handleReadFailure(page, error, started);
   }
+}
+
+async function noteAttempt(page: ReadPage, reason: string, durationMs: number) {
+  const entry = { reason, durationMs, phase: page.read_phase ?? "first" };
+  await sql(`update pages set attempt_log = coalesce(attempt_log, '[]'::jsonb) || $2::jsonb where id = $1`, [page.id, JSON.stringify([entry])]);
 }
 
 function stuckLimit(): number {

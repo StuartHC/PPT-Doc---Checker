@@ -178,6 +178,7 @@ function comparePet(args: {
   compareIdentityAgainst(findings, label, "species", "especie", exportPet.species, cvsPet?.species, "CVS");
   compareBreedAgainst(findings, label, exportPet.breed, passportPet?.breed, "passport");
   compareBreedAgainst(findings, label, exportPet.breed, cvsPet?.breed, "CVS");
+  compareBreedAgainst(findings, label, exportPet.breed, permitPet?.breed, "import permit");
   compareSexAgainst(findings, label, exportPet.sex, passportPet?.sex, "passport");
   compareSexAgainst(findings, label, exportPet.sex, cvsPet?.sex, "CVS");
   compareDateAgainst(findings, label, "date of birth", "fecha de nacimiento", exportPet.dateOfBirth, passportPet?.dateOfBirth, "passport", true);
@@ -628,23 +629,7 @@ function compareChipAgainst(
   const exportDigits = normalizeChip(exportChip.value);
   const earlierDigits = normalizeChip(earlier.value);
   const short = !exportDigits || exportDigits.length !== 15 || !earlierDigits || earlierDigits.length !== 15;
-  if (exportDigits && exportDigits === earlierDigits && !short) {
-    if (exportChip.agreed === false || earlier.agreed === false || exportChip.confidence !== "high" || earlier.confidence !== "high") {
-      findings.push(finding({
-        severity: "check",
-        field: "microchip",
-        petLabel: label,
-        certificateValue: exportChip.value,
-        earlierValue: earlier.value,
-        earlierSource: source,
-        messageEn: `${label}: Check this by eye. The microchip was read only once.`,
-        messageEs: `${label}: Revíselo a ojo. El microchip se leyó una sola vez.`,
-        pageId: exportChip.pageId,
-        earlierPageId: earlier.pageId,
-      }));
-    }
-    return;
-  }
+  if (exportDigits && exportDigits === earlierDigits && !short) return;
   const diffs = digitDiffs(exportChip.value, earlier.value);
   const lengthNote = chipLengthNote(exportDigits, earlierDigits);
   const severity = handwritten(earlier) || !accepted(earlier) ? "check" : "problem";
@@ -839,14 +824,15 @@ function compareBreed(findings: Finding[], label: string, exportSeen: Seen, earl
     return;
   }
   if (extra.length > 0) {
+    const confidentPrinted = exportSeen.confidence === "high" && earlier.confidence === "high" && !handwritten(exportSeen) && !handwritten(earlier);
     findings.push(finding({
-      severity: "problem",
+      severity: confidentPrinted ? "problem" : "check",
       field: "breed",
       petLabel: label,
       certificateValue: exportSeen.value,
       earlierValue: earlier.value,
       earlierSource: sourceLabel(earlier),
-      messageEn: `${label}: the breed does not match.`,
+      messageEn: confidentPrinted ? `${label}: the breed does not match.` : `${label}: Check this by eye. The breed does not match.`,
       messageEs: `${label}: la raza no coincide.`,
       pageId: exportSeen.pageId,
       fieldPath: "breed",
@@ -1443,21 +1429,7 @@ function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earl
     }));
     return;
   }
-  if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) {
-    if (exportSeen.agreed === false || earlier.agreed === false) {
-      findings.push(finding({
-        severity: "check",
-        field: "rabies batch",
-        petLabel: label,
-        certificateValue: exportSeen.value,
-        earlierValue: earlier.value,
-        earlierSource: source,
-        messageEn: `${label}: Check this by eye. The rabies batch was read only once.`,
-        messageEs: `${label}: Revíselo a ojo. El lote de rabia se leyó una sola vez.`,
-      }));
-    }
-    return;
-  }
+  if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) return;
   if (!exportSeen.value) {
     findings.push(unreadableField(label, "rabies batch", "lote de rabia", exportSeen));
     return;
@@ -1640,15 +1612,16 @@ function compareOwners(findings: Finding[], exportSeen: Seen, sources: { seen: S
     if (relation === "same" || relation === "contained") continue;
     if (relation === "close") {
       notes.push(`${paperLabel(source.source)}: ${earlierName}`);
-      if (severity !== "check") severity = "warning";
+      severity = "warning";
       continue;
     }
     notes.push(`${paperLabel(source.source)}: ${earlierName}`);
-    severity = "check";
+    severity = "warning";
   }
   if (!severity) return;
+  const passportDifferent = sources.some((item) => item.source === "passport" && ownerRelation(exportSeen.value ?? "", item.seen.value ?? "") === "different");
   findings.push(finding({
-    severity,
+    severity: "warning",
     field: "owner",
     certificateValue: exportName,
     earlierValue: notes.join("; "),
@@ -1656,9 +1629,17 @@ function compareOwners(findings: Finding[], exportSeen: Seen, sources: { seen: S
       const relation = ownerRelation(exportSeen.value ?? "", item.seen.value ?? "");
       return relation !== "same" && relation !== "contained";
     }).map((item) => item.source).join(", "),
-    messageEn: severity === "warning"
+    pageId: exportSeen.pageId,
+    earlierPageId: sources.find((item) => item.seen.pageId)?.seen.pageId,
+    pictures: [
+      exportSeen.pageId ? { pageId: exportSeen.pageId, label: "export certificate", field: "owner" } : null,
+      ...sources.filter((item) => item.seen.pageId).map((item) => ({ pageId: item.seen.pageId!, label: item.source, field: "owner" })),
+    ].filter((picture): picture is { pageId: string; label: string; field: string } => Boolean(picture)),
+    messageEn: passportDifferent
+      ? `The passport owner is completely different. The passport can name a previous owner. Certificate: ${exportName}. ${notes.join(". ")}.`
+      : severity === "warning"
       ? `The owner names are close but not written the same. Certificate: ${exportName}. ${notes.join(". ")}.`
-      : `Check this by eye. The owner names do not agree. Certificate: ${exportName}. ${notes.join(". ")}.`,
+      : `The owner names are written differently. Certificate: ${exportName}. ${notes.join(". ")}.`,
     messageEs: severity === "warning"
       ? `Los nombres del propietario se parecen, pero no están escritos igual.`
       : `Revíselo a ojo. Los nombres del propietario no coinciden.`,

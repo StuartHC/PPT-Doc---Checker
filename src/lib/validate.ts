@@ -19,8 +19,12 @@ export function acceptChip(value: string | null | undefined): { value: string | 
 
 export function acceptDate(value: string | null | undefined): { value: string | null; unread: boolean } {
   if (!value?.trim()) return { value: null, unread: true };
-  if (!parseDate(value)) return { value: null, unread: true };
-  return { value: value.trim(), unread: false };
+  const iso = parseDate(value);
+  if (!iso) return { value: null, unread: true };
+  const text = value.trim();
+  const short = text.match(/^(\d{1,2})([\/.\-])(\d{1,2})\2(\d{2})$/);
+  if (short) return { value: `${short[1].padStart(2, "0")}/${short[3].padStart(2, "0")}/20${short[4]}`, unread: false };
+  return { value: text, unread: false };
 }
 
 export function sameCell(a: string | null | undefined, b: string | null | undefined): boolean {

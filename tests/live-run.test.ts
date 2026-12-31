@@ -753,4 +753,31 @@ test("a breed that is only the pet name is not accepted", async () => {
   assert.equal(page.pets[0]?.breed, null);
 });
 
+test("an unsure chip that matches the certificate is not an item", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].microchip = S("900 111 222 333 444", "passport", "medium");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "microchip"), false);
+});
+
+test("a confident printed breed mismatch is a problem", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].breed = S("Husky x Basenji", "passport", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.find((item) => item.field === "breed" && item.earlierSource === "passport")?.severity, "problem");
+});
+
+test("a different passport owner is a warning with pictures", () => {
+  const documents = cleanSet();
+  const passport = documents.find((item) => item.role === "passport")!;
+  passport.owner = S("Jordan Blake", "passport", "high");
+  passport.owner.pageId = "pass-owner";
+  documents.find((item) => item.role === "export_certificate")!.consignee.pageId = "cert-owner";
+  const result = compareShipment({ destination: "AE", documents });
+  const owner = result.findings.find((item) => item.field === "owner");
+  assert.equal(owner?.severity, "warning");
+  assert.match(owner?.messageEn ?? "", /previous owner/);
+  assert.ok(owner?.pictures?.length);
+});
+
 void (null as unknown as PageRead);

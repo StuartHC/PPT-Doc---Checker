@@ -99,6 +99,7 @@ test("a contained owner name is not an item", () => {
 test("dates and chips normalise", () => {
   assert.equal(parseDate("04 DEC 2026"), "2026-12-04");
   assert.equal(parseDate("22/12/2026"), "2026-12-22");
+  assert.equal(parseDate("26/11/26"), "2026-11-26");
   assert.equal(normalizeChip("900 111 222 333 444"), "900111222333444");
 });
 
