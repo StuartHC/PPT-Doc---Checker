@@ -424,17 +424,29 @@ export async function confirmPassportPages(checkId: string, stage: string, pageI
   if (!check) throw new Error("Check not found.");
   const chosen = new Set(pageIds.filter((id) => typeof id === "string" && id));
   if (!chosen.size) throw new Error("Pick at least one passport page.");
-  const pages = await sql<{ id: string }>(
-    `select pages.id from pages join documents on documents.id = pages.document_id
-     where pages.check_id = $1 and documents.role = 'passport' and pages.read_status in ('hold', 'skipped', 'pending')`,
+  const docs = await sql<{ id: string; page_count: number | null; read_status: string }>(
+    `select id, page_count, read_status from documents where check_id = $1 and role = 'passport'`,
+    [checkId],
+  );
+  if (!docs.length) throw new Error("There are no passport pages to pick.");
+  for (const doc of docs) {
+    const counted = await sql<{ n: string }>(`select count(*)::text as n from pages where document_id = $1`, [doc.id]);
+    if (doc.read_status === "preparing" || Number(counted[0]?.n ?? 0) < (doc.page_count ?? 0)) {
+      throw new Error("Wait until every passport page is ready.");
+    }
+  }
+  const pages = await sql<{ id: string; read_status: string }>(
+    `select pages.id, pages.read_status from pages join documents on documents.id = pages.document_id
+     where pages.check_id = $1 and documents.role = 'passport'`,
     [checkId],
   );
   if (!pages.length) throw new Error("There are no passport pages to pick.");
   if ([...chosen].some((id) => !pages.some((page) => page.id === id))) throw new Error("That passport page is not on this check.");
   for (const page of pages) {
+    const next = chosen.has(page.id) ? (page.read_status === "read" ? "read" : "pending") : "skipped";
     await sql(
       `update pages set read_status = $2, error = null where id = $1`,
-      [page.id, chosen.has(page.id) ? "pending" : "skipped"],
+      [page.id, next],
     );
   }
   await touch(checkId, "reading");
@@ -837,7 +849,7 @@ async function saveRead(page: ReadPage, read: PageRead, started: number, promptT
   await sql(
     `update pages set read_status = 'read', read_phase = 'done', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
             read_started_at = null, read_duration_ms = $3, read_seconds = $7, read_http_status = 200, read_error_type = null, read_rotation = $6,
-            read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
+            read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1 and read_status <> 'skipped'`,
     [page.id, JSON.stringify(read), Date.now() - started, promptTokens, completionTokens, rotation, pageSeconds(page, started)],
   );
 }

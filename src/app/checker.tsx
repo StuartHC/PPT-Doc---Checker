@@ -93,7 +93,7 @@ export function Checker({ checkId }: { checkId?: string }) {
   const readAgain = useRef(false);
   const pendingRoute504 = useRef(0);
   const [pickedPages, setPickedPages] = useState<string[]>([]);
-  const pickedReady = useRef("");
+  const [changingPicks, setChangingPicks] = useState(false);
 
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
@@ -135,14 +135,11 @@ export function Checker({ checkId }: { checkId?: string }) {
     const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status))
       || data.documents.some((doc) => doc.read_status === "pending" || doc.read_status === "preparing");
     if (unfinished && readerReady && !readLoop.current) void readAll(false);
-    const hold = data.pages.filter((page) => page.read_status === "hold");
-    const holdKey = hold.map((page) => page.id).join(",");
-    if (holdKey) {
-      const holdIds = new Set(hold.map((page) => page.id));
-      setPickedPages((current) => current.filter((id) => holdIds.has(id)));
-      pickedReady.current = holdKey;
-    } else {
-      pickedReady.current = "";
+    const passportIds = new Set(data.documents.filter((doc) => doc.role === "passport").map((doc) => doc.id));
+    const passportPages = data.pages.filter((page) => passportIds.has(page.document_id));
+    if (passportPages.length) {
+      const ids = new Set(passportPages.map((page) => page.id));
+      setPickedPages((current) => current.filter((id) => ids.has(id)));
     }
   }
 
@@ -554,13 +551,10 @@ export function Checker({ checkId }: { checkId?: string }) {
                   }}
                 />
               ))}
-              {detail.pages.some((page) => page.read_status === "hold") && (
+              {passportReady(detail) && (detail.pages.some((page) => page.read_status === "hold") || changingPicks) && (
                 <PassportPicker
                   checkId={checkId}
-                  pages={detail.pages.filter((page) => {
-                    const doc = detail.documents.find((item) => item.id === page.document_id);
-                    return doc?.role === "passport" && page.read_status === "hold";
-                  })}
+                  pages={passportPageList(detail)}
                   picked={pickedPages}
                   copy={copy}
                   onToggle={(pageId) => setPickedPages((current) => current.includes(pageId) ? current.filter((id) => id !== pageId) : [...current, pageId])}
@@ -580,10 +574,19 @@ export function Checker({ checkId }: { checkId?: string }) {
                       setError(data.error || copy.passportPickNeed);
                       return;
                     }
+                    setChangingPicks(false);
                     await refreshDetail(checkId);
                     if (readerReady) await readAll(false);
                   }}
                 />
+              )}
+              {passportReady(detail) && !detail.pages.some((page) => page.read_status === "hold") && !changingPicks && passportPageList(detail).length > 0 && (
+                <div style={{ marginTop: 10 }}>
+                  <button className="ghost" type="button" onClick={() => {
+                    setPickedPages(passportPageList(detail).filter((page) => page.read_status !== "skipped").map((page) => page.id));
+                    setChangingPicks(true);
+                  }}>{copy.passportPickChange}</button>
+                </div>
               )}
               <div style={{ marginTop: 14 }}>
                 <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
@@ -686,6 +689,20 @@ export function Checker({ checkId }: { checkId?: string }) {
       )}
     </main>
   );
+}
+
+function passportPageList(detail: Detail): PageInfo[] {
+  const ids = new Set(detail.documents.filter((doc) => doc.role === "passport").map((doc) => doc.id));
+  return detail.pages.filter((page) => ids.has(page.document_id)).sort((left, right) => left.page_number - right.page_number);
+}
+
+function passportReady(detail: Detail): boolean {
+  const docs = detail.documents.filter((doc) => doc.role === "passport");
+  if (!docs.length) return false;
+  return docs.every((doc) => {
+    const pages = detail.pages.filter((page) => page.document_id === doc.id);
+    return doc.read_status !== "preparing" && (doc.page_count ?? 0) > 0 && pages.length >= (doc.page_count ?? 0);
+  });
 }
 
 function OutcomePill({ outcome, copy }: { outcome: string | null; copy: ReturnType<typeof t> }) {
