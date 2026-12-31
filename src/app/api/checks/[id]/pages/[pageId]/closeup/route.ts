@@ -21,11 +21,16 @@ export async function GET(
   const pages = await listPages(id);
   const page = pages.find((item) => item.id === pageId);
   const read = page?.extraction_json as PageRead | null;
-  const region = read?.regions?.find((item) => item.field === field);
-  const reliable = region && region.w > 0.05 && region.h > 0.03 && region.w < 0.98;
+  const needle = field.toLowerCase();
+  const region = read?.regions?.find((item) => {
+    const name = item.field.toLowerCase();
+    return name === needle || needle.includes(name) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
+  });
+  const reliable = region && region.w > 0.04 && region.h > 0.02 && region.w <= 1 && region.h <= 1;
   const cropped = reliable
     ? await cropEnlarge(image, region)
-    : await halfPage(image, "full");
+    : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
+  void halfPage;
   return new Response(new Uint8Array(cropped), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });

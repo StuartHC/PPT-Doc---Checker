@@ -440,7 +440,7 @@ async function loadReadPages(checkId: string): Promise<ReadPage[]> {
             d.role, d.filename
      from pages p join documents d on d.id = p.document_id
      where p.check_id = $1
-     order by d.created_at, p.page_number`,
+     order by case d.role when 'export_certificate' then 0 when 'passport' then 1 when 'cvs' then 2 when 'awb' then 3 when 'permit' then 4 else 5 end, p.page_number`,
     [checkId],
   );
 }
@@ -655,10 +655,18 @@ async function bumpCalls(page: ReadPage, extra: number) {
 
 async function finishUncertain(page: ReadPage) {
   const current = page.extraction_json ?? page.first_json;
-  if (current && usableRead(current)) {
+  const requiredUnfinished = needsDoubleRead(page.role) && !page.second_json;
+  if (current && usableRead(current) && !requiredUnfinished) {
     await sql(
       `update pages set read_status = 'read', read_phase = 'done', extraction_json = $2::jsonb, deferred_id = null, error = null, read_error_type = 'call_limit' where id = $1`,
       [page.id, JSON.stringify(markPageUncertain(current))],
+    );
+    return;
+  }
+  if (requiredUnfinished) {
+    await sql(
+      `update pages set read_status = 'error', read_phase = 'done', extraction_json = $2::jsonb, error = $3, deferred_id = null, read_error_type = 'required_read_unfinished' where id = $1`,
+      [page.id, current ? JSON.stringify(markPageUncertain(current)) : null, "A required second read did not finish."],
     );
     return;
   }

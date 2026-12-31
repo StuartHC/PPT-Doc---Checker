@@ -191,8 +191,12 @@ const ADDRESS_WORDS = new Set([
   "united", "arab", "apartment", "apt", "floor", "building", "urb", "urbanizacion",
 ]);
 
+export function ownerNames(value: string): string[] {
+  return value.split(/\s*[\/|]\s*|\n/).map((part) => ownerNameOnly(part)).filter(Boolean);
+}
+
 export function ownerNameOnly(value: string): string {
-  const first = value.split(/\n|,|;|\|/)[0] ?? value;
+  const first = value.split(/\n|,|;/)[0] ?? value;
   const withoutCare = first
     .replace(/\bc\/o\b.*$/i, "")
     .replace(/\bcare of\b.*$/i, "")

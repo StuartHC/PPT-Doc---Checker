@@ -23,6 +23,7 @@ export interface Seen {
   ambiguous?: string[];
   workedOut?: boolean;
   reads?: string[];
+  agreed?: boolean;
 }
 
 export interface VaccineRow {

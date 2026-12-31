@@ -1,0 +1,190 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { compareShipment, currentRabies } from "../src/lib/compare";
+import { extractionFromPages, mergeAnimalPages } from "../src/lib/extract";
+import { ownerNames } from "../src/lib/normalize";
+import type { PageRead } from "../src/lib/types";
+import { cleanSet, pet, rabies, S } from "./helpers";
+
+test("a low valid-until does not discard the latest rabies row", () => {
+  const documents = cleanSet();
+  const passport = documents.find((item) => item.role === "passport")!;
+  passport.pets[0].rabies = [{
+    ...rabies("passport"),
+    validUntil: S("01/12/2027", "passport", "low"),
+  }];
+  const current = currentRabies(passport.pets);
+  assert.equal(current.unread, false);
+  assert.equal(current.row?.batch.value, "AB12");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => /latest rabies entry could not be read on the passport/i.test(item.messageEn)), false);
+  assert.ok(result.findings.some((item) => item.field === "rabies valid until" && item.earlierValue === "01/12/2027"));
+});
+
+test("a low-confidence matching batch stays visible and is not accepted from one read", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = S("AB12", "cvs", "low");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "rabies batch" && finding.earlierSource === "CVS");
+  assert.equal(item?.earlierValue, "AB12");
+  assert.equal(item?.severity, "check");
+  assert.notEqual(result.outcome, "all_good");
+});
+
+test("two agreeing reads of a matching batch can be accepted", () => {
+  const documents = cleanSet();
+  const batch = S("AB12", "cvs", "low");
+  batch.agreed = true;
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = batch;
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.earlierSource === "CVS"), false);
+});
+
+test("a worked-out matching flight date is a warning, not a blocker", () => {
+  const documents = cleanSet();
+  const awb = documents.find((item) => item.role === "awb")!;
+  awb.departureDate = { ...S("20/12/2026", "awb", "low"), workedOut: true };
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "departure date" && item.severity !== "warning"), false);
+  assert.ok(result.findings.some((item) => item.field === "departure date" && item.severity === "warning"));
+});
+
+test("repeated parasite rows merge by type and date", () => {
+  const extraction = extractionFromPages("cvs", "cvs", "cvs.jpg", [1, 2, 3].map((pageNumber) => ({
+    pageNumber,
+    pageId: `p${pageNumber}`,
+    documentId: "cvs",
+    readable: true,
+    orientation: "upright" as const,
+    docKind: "cvs",
+    historical: false,
+    certificateNumber: null,
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: "Alex Rivera",
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    pets: [{
+      name: "Nala", microchip: pageNumber === 1 ? "900111222333444" : null, species: "dog", breed: "Labrador", sex: "Female", dateOfBirth: "01/02/2020", colour: "black",
+      rabies: [], otherVaccines: [],
+      parasites: [
+        { kind: "internal" as const, date: "10/12/2026", product: pageNumber === 1 ? "Milpro" : "Milproo", manufacturer: "Maker", confidence: "high" as const },
+        { kind: "external" as const, date: "10/12/2026", product: "Frontline", manufacturer: "Maker", confidence: "high" as const },
+      ],
+    }],
+    notes: null,
+    fieldConfidence: {},
+  })));
+  assert.equal(extraction.pets.length, 1);
+  assert.equal(extraction.pets[0]?.parasites.length, 2);
+});
+
+test("a close product spelling with the same date is one warning", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milpra", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const items = result.findings.filter((item) => item.field === "internal parasite product");
+  assert.equal(items.length, 1);
+  assert.equal(items[0]?.severity, "warning");
+});
+
+test("a strength difference stays check by eye", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].parasites[0].product = S("Milpro 12.5 mg", "export_certificate");
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milpro 125 mg", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.ok(result.findings.some((item) => item.field === "internal parasite product" && item.severity === "check"));
+  assert.notEqual(result.outcome, "all_good");
+});
+
+test("one suspect chip is shown once with every paper", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].microchip = S("900111222333445", "cvs", "low");
+  const result = compareShipment({ destination: "AE", documents });
+  const chips = result.findings.filter((item) => item.field === "microchip" && item.severity === "check");
+  assert.equal(chips.length, 1);
+});
+
+test("both passport owners are compared and the warning names them", () => {
+  assert.deepEqual(ownerNames("Alex Rivera | Sam Cole"), ["Alex Rivera", "Sam Cole"]);
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.owner = S("Alex Rivera | Sam Cole", "passport");
+  const matched = compareShipment({ destination: "AE", documents });
+  assert.equal(matched.findings.some((item) => item.field === "owner" && item.earlierSource === "passport"), false);
+  documents.find((item) => item.role === "export_certificate")!.consignee = S("Jordan Blake", "export_certificate");
+  documents.find((item) => item.role === "awb")!.consignee = S("Jordan Blake", "awb");
+  documents.find((item) => item.role === "cvs")!.owner = S("Jordan Blake", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const owner = result.findings.find((item) => item.field === "owner" && item.earlierSource === "passport");
+  assert.match(owner?.messageEn ?? "", /Alex Rivera/);
+  assert.match(owner?.messageEn ?? "", /Sam Cole/);
+  assert.equal(/first name matches/.test(owner?.messageEn ?? ""), false);
+});
+
+test("the passport parasite warning is shown once", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].parasites = [
+    { kind: "internal", date: S("01/12/2026", "passport"), product: S("Milpro", "passport"), manufacturer: S("Maker", "passport") },
+  ];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.filter((item) => item.field === "passport parasite treatment").length, 1);
+});
+
+test("history pages without a chip stay one pet when a short chip is low confidence", () => {
+  const full = pet("other");
+  const short = pet("other", { microchip: "90011122233344" });
+  short.microchip.confidence = "low";
+  const blank = pet("other", { microchip: "" });
+  blank.microchip = S(null, "other", "unreadable");
+  const merged = mergeAnimalPages([full, blank, short], true);
+  assert.equal(merged.length, 1);
+});
+
+test("a certificate chip missing one digit on one page cannot be green", () => {
+  const documents = cleanSet();
+  const cert = documents.find((item) => item.role === "export_certificate")!;
+  cert.pets = [
+    pet("export_certificate"),
+    pet("export_certificate", { microchip: "90011122233344" }),
+  ];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.notEqual(result.outcome, "all_good");
+});
+
+test("a certificate rabies batch with one letter changed cannot be green", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB13" })];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.notEqual(result.outcome, "all_good");
+  assert.ok(result.findings.some((item) => item.field === "rabies batch"));
+});
+
+test("a required unfinished read cannot be green", () => {
+  const result = compareShipment({
+    destination: "AE",
+    documents: cleanSet(),
+    uploaded: [{ role: "passport", read: true, filename: "passport.pdf", unreadPages: [4] }],
+  });
+  assert.notEqual(result.outcome, "all_good");
+});
+
+test("a matching set is green with only warnings after uncertain values are confirmed", () => {
+  const documents = cleanSet();
+  const batch = S("AB12", "cvs", "high");
+  batch.agreed = true;
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = batch;
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milpra", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.outcome, "all_good");
+  assert.equal(result.findings.some((item) => item.severity === "problem" || item.severity === "check" || item.severity === "unreadable"), false);
+});
+
+void (null as unknown as PageRead);
