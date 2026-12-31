@@ -58,14 +58,17 @@ function listen(handler: (req: import("node:http").IncomingMessage, res: import(
 }
 
 test("a stand-in with slow and stuck jobs still finishes every page", { timeout: 30_000 }, async () => {
-  process.env.READ_STUCK_MS = "20";
+  process.env.READ_STUCK_MS = "400";
   const polls = new Map<string, number>();
   let posts = 0;
+  let stuckId = "";
   const mock = await listen((req, res) => {
     if (req.method === "POST") {
       posts += 1;
+      const id = `job-${posts}`;
+      if (posts === 3) stuckId = id;
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ request_id: `job-${posts}` }));
+      res.end(JSON.stringify({ request_id: id }));
       return;
     }
     const id = decodeURIComponent(req.url?.split("/").pop() ?? "");
@@ -77,7 +80,7 @@ test("a stand-in with slow and stuck jobs still finishes every page", { timeout:
       res.end();
       return;
     }
-    if (jobNumber === 3) {
+    if (id === stuckId) {
       res.writeHead(202);
       res.end();
       return;
@@ -103,14 +106,14 @@ test("a stand-in with slow and stuck jobs still finishes every page", { timeout:
   }
   let done = false;
   let turns = 0;
-  while (!done && turns < 80) {
+  while (!done && turns < 120) {
     turns += 1;
     const step = await readNextPage(check.id, "production");
     done = step.done;
-    await new Promise((resolve) => setTimeout(resolve, 15));
+    await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  const pages = await sql<{ read_status: string; extraction_json: PageRead | null; read_error_type: string | null }>(
-    `select read_status, extraction_json, read_error_type from pages where check_id = $1 order by id`,
+  const pages = await sql<{ read_status: string; extraction_json: PageRead | null; read_error_type: string | null; attempt_log: { reason: string }[] | null }>(
+    `select read_status, extraction_json, read_error_type, attempt_log from pages where check_id = $1 order by id`,
     [check.id],
   );
   await mock.close();
@@ -118,7 +121,67 @@ test("a stand-in with slow and stuck jobs still finishes every page", { timeout:
   delete process.env.READ_STUCK_MS;
   assert.equal(done, true);
   assert.equal(pages.length, 4);
-  assert.ok(pages.every((page) => page.read_status === "read" || page.read_status === "error"));
-  assert.ok(pages.some((page) => page.read_status === "read"));
-  assert.ok(pages.some((page) => page.read_error_type === "stuck" || page.read_status === "read"));
+  assert.ok(pages.every((page) => page.read_status === "read"));
+  assert.ok(posts >= 5);
+  assert.ok(pages.some((page) => (page.attempt_log ?? []).some((entry) => entry.reason === "replaced once")));
+});
+
+test("a hanging reader job does not stop the other pages from starting", { timeout: 20_000 }, async () => {
+  let posts = 0;
+  const release = { open: false };
+  const mock = await listen((req, res) => {
+    if (req.method === "POST") {
+      posts += 1;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ request_id: `hang-${posts}` }));
+      return;
+    }
+    const id = decodeURIComponent(req.url?.split("/").pop() ?? "");
+    if (id === "hang-1" && !release.open) {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(GOOD) } }] }));
+  });
+  process.env.GROK_API_BASE = mock.base;
+  const { createCheck, readNextPage } = await import("../src/lib/store");
+  const { sql } = await import("../src/lib/db");
+  const check = await createCheck({ stage: "production", title: "Queue", destination: "AE", sub: "user:dev", name: "Dev Viewer" });
+  const jpeg = await sharp({ create: { width: 40, height: 60, channels: 3, background: { r: 240, g: 244, b: 250 } } }).jpeg().toBuffer();
+  for (let index = 1; index <= 4; index++) {
+    const documentId = `queue-${check.id}-${index}`;
+    await sql(
+      `insert into documents (id, check_id, role, filename, mime, byte_size, content, read_status, page_count) values ($1,$2,'other',$3,'image/jpeg',$4,$5,'pending',1)`,
+      [documentId, check.id, `queue-${index}.jpg`, jpeg.length, jpeg],
+    );
+    await sql(
+      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, read_status) values ($1,$2,$3,1,$4,40,60,'pending')`,
+      [`queue-page-${check.id}-${index}`, documentId, check.id, jpeg],
+    );
+  }
+  const started = Date.now();
+  await readNextPage(check.id, "production");
+  await readNextPage(check.id, "production");
+  const mid = await sql<{ read_status: string; read_attempt: number }>(
+    `select read_status, read_attempt from pages where check_id = $1`,
+    [check.id],
+  );
+  const startedPages = mid.filter((page) => page.read_attempt > 0 || page.read_status !== "pending").length;
+  release.open = true;
+  let done = false;
+  let turns = 0;
+  while (!done && turns < 40) {
+    turns += 1;
+    const step = await readNextPage(check.id, "production");
+    done = step.done;
+  }
+  const pages = await sql<{ read_status: string }>(`select read_status from pages where check_id = $1`, [check.id]);
+  await mock.close();
+  delete process.env.GROK_API_BASE;
+  assert.ok(Date.now() - started < 15_000);
+  assert.ok(startedPages >= 2, `expected the free slot to start another page, started ${startedPages}`);
+  assert.equal(done, true);
+  assert.ok(pages.every((page) => page.read_status === "read"));
 });
