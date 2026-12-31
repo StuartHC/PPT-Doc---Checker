@@ -98,7 +98,7 @@ export function compareShipment(input: CompareInput): CheckResult {
   }
 
   if (exportCert.length === 0) {
-    return finish(findings, []);
+    return finish(findings, [], docs);
   }
 
   const exportDoc = mergeDocs(exportCert, "export_certificate");
@@ -140,7 +140,7 @@ export function compareShipment(input: CompareInput): CheckResult {
   compareAnexo(findings, exportDoc, anexo);
   compareHistory(findings, exportDoc, history);
 
-  return finish(findings, petSummaries);
+  return finish(findings, petSummaries, docs);
 }
 
 function comparePet(args: {
@@ -968,25 +968,41 @@ function compareParasites(
       }));
     } else {
       const cvsDate = parseDate(cvsRow.date.value);
+      const dateMisread = Boolean(cvsRow.date.implausible || exportRow.date.implausible);
       if (cvsDate !== exportDate) {
         findings.push(finding({
-          severity: "problem",
+          severity: dateMisread ? "check" : "problem",
           field: `${kind} parasite date`,
           petLabel: label,
           certificateValue: exportRow.date.value,
           earlierValue: cvsRow.date.value,
           earlierSource: "CVS",
-          messageEn: `${label}: the ${kind} parasite date does not match the CVS.`,
-          messageEs: `${label}: la fecha del tratamiento ${kind === "internal" ? "interno" : "externo"} no coincide con el CVS.`,
+          messageEn: dateMisread
+            ? `${label}: Check this by eye. Likely misread year. The ${kind} parasite date on the CVS was read as ${cvsRow.date.value}.`
+            : `${label}: Check this by eye. The ${kind} parasite date does not match the CVS.`,
+          messageEs: dateMisread
+            ? `${label}: Revíselo a ojo. Probable año mal leído.`
+            : `${label}: la fecha del tratamiento ${kind === "internal" ? "interno" : "externo"} no coincide con el CVS.`,
+          pageId: exportRow.date.pageId,
+          earlierPageId: cvsRow.date.pageId,
         }));
       }
       if (exportRow.product.value && cvsRow.product.value && !sameParasiteProduct(exportRow.product.value, cvsRow.product.value)) {
         const left = parasiteProductKey(exportRow.product.value);
         const right = parasiteProductKey(cvsRow.product.value);
-        const closeName = Boolean(left.brand && right.brand && levenshtein(left.brand, right.brand) <= 2 && left.strength === right.strength);
+        const letterGap = left.brand && right.brand ? levenshtein(left.brand, right.brand) : 99;
+        const handwrittenClose = handwritten(cvsRow.product) && letterGap <= 3 && (!left.strength || !right.strength || left.strength === right.strength);
+        const closeName = Boolean(left.brand && right.brand && letterGap <= 2 && left.strength === right.strength) || handwrittenClose;
         const makerSame = !exportRow.manufacturer.value || !cvsRow.manufacturer.value || sameText(exportRow.manufacturer.value, cvsRow.manufacturer.value);
         const strengthDiffers = Boolean(left.strength && right.strength && left.strength !== right.strength);
-        const severity = strengthDiffers ? "check" : closeName && makerSame && cvsDate === exportDate ? "warning" : differenceSeverity(exportRow.product, cvsRow.product);
+        const severity = dateMisread ? "check" : strengthDiffers ? "check" : closeName && makerSame && (cvsDate === exportDate || dateMisread) ? "warning" : differenceSeverity(exportRow.product, cvsRow.product);
+        if (dateMisread) {
+          const dateItem = findings.find((item) => item.field === `${kind} parasite date` && item.petLabel === label);
+          if (dateItem) {
+            dateItem.messageEn = sentence(`${label}: Check this by eye. Likely misread year. The ${kind} parasite date and product on the CVS need a look.`);
+            continue;
+          }
+        }
         findings.push(finding({
           severity,
           field: `${kind} parasite product`,
@@ -1168,7 +1184,9 @@ function compareDateField(
       certificateValue: exportSeen.value,
       earlierValue: earlier.value,
       earlierSource: paper,
-      messageEn: `${label}: Check this by eye. ${en} on the ${paper} was read as ${earlier.value}.`,
+      messageEn: earlier.implausible
+        ? `${label}: Check this by eye. Likely misread year. ${en} on the ${paper} was read as ${earlier.value}.`
+        : `${label}: Check this by eye. ${en} on the ${paper} was read as ${earlier.value}.`,
       messageEs: `${label}: Revíselo a ojo. ${es} en ${paper} se leyó como ${earlier.value}.`,
       pageId: exportSeen.pageId,
       earlierPageId: earlier.pageId,
@@ -1955,12 +1973,14 @@ function prepareDocuments(documents: DocExtraction[]): DocExtraction[] {
   for (const doc of prepared) {
     for (const pet of doc.pets) {
       markPaper(pet, doc.role === "cvs");
-      flagSharedBatches(pet.rabies);
-      flagSharedBatches(pet.otherVaccines);
       pet.parasites = mergeSplitParasites(pet.parasites);
     }
   }
   flagImplausibleDates(prepared, departure);
+  for (const doc of prepared) {
+    if (doc.role === "export_certificate") continue;
+    for (const pet of doc.pets) flagSharedBatches([...pet.rabies, ...pet.otherVaccines]);
+  }
   return prepared;
 }
 
@@ -2026,22 +2046,55 @@ function mergeSplitParasites(rows: ParasiteRow[]): ParasiteRow[] {
   return out;
 }
 
+function dayMonth(value: string | null | undefined): string | null {
+  const iso = parseDate(value);
+  return iso ? iso.slice(5) : null;
+}
+
+function yearsApart(left: string, right: string): number {
+  return Math.abs(Number(left.slice(0, 4)) - Number(right.slice(0, 4)));
+}
+
+function flagSeenDate(seenValue: Seen, anchors: string[], peers: Seen[], departure: string | null) {
+  const iso = parseDate(seenValue.value);
+  if (!iso) return;
+  const far = anchors.some((anchor) => yearsApart(iso, anchor) >= 5);
+  const peerMatch = peers.some((peer) => {
+    const other = parseDate(peer.value);
+    return Boolean(other && dayMonth(peer.value) === dayMonth(seenValue.value) && other.slice(0, 4) !== iso.slice(0, 4) && (!departure || yearsApart(other, departure) < 5));
+  });
+  if (far && peerMatch) {
+    seenValue.confidence = "low";
+    seenValue.implausible = true;
+  }
+}
+
 function flagImplausibleDates(documents: DocExtraction[], departure: string | null) {
-  const papers = documents.filter((doc) => doc.role === "passport" || doc.role === "cvs" || doc.role === "export_certificate");
-  for (const doc of papers) {
-    if (doc.role === "export_certificate") continue;
+  const preExport = documents.filter((doc) => doc.role === "passport" || doc.role === "cvs");
+  const anchors = [departure, ...documents.map((doc) => parseDate(doc.departureDate.value))].filter((value): value is string => Boolean(value));
+  const allDates = (pick: (doc: DocExtraction) => Seen[]) => documents.flatMap(pick);
+  for (const doc of preExport) {
     for (const pet of doc.pets) {
-      for (const row of pet.rabies) {
+      const peers = (select: (other: PetFields) => Seen[]) => documents.filter((other) => other !== doc).flatMap((other) => other.pets.flatMap(select));
+      for (const row of [...pet.rabies, ...pet.otherVaccines]) {
+        flagSeenDate(row.dateGiven, anchors, peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.dateGiven)), departure);
+        flagSeenDate(row.validUntil, anchors, peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.validUntil)), departure);
         const until = parseDate(row.validUntil.value);
-        const given = parseDate(row.dateGiven.value);
-        const expired = Boolean(until && departure && compareIso(until, departure) < 0);
-        const others = papers.filter((other) => other !== doc).flatMap((other) => other.pets.flatMap((item) => item.rabies));
-        const agreedYear = others.map((item) => parseDate(item.dateGiven.value)?.slice(0, 4)).filter(Boolean);
-        const yearOff = Boolean(given && agreedYear.length >= 1 && agreedYear.every((year) => year === agreedYear[0]) && Math.abs(Number(given.slice(0, 4)) - Number(agreedYear[0])) >= 8);
-        if (!expired && !yearOff) continue;
-        row.dateGiven = { ...row.dateGiven, confidence: "low" };
-        row.validUntil = { ...row.validUntil, confidence: "low" };
+        const peerCurrent = peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.validUntil)).some((peer) => {
+          const other = parseDate(peer.value);
+          return Boolean(other && departure && compareIso(other, departure) >= 0);
+        });
+        if (until && departure && compareIso(until, departure) < 0 && peerCurrent) {
+          row.validUntil.confidence = "low";
+          row.validUntil.implausible = true;
+          row.dateGiven.confidence = "low";
+          row.dateGiven.implausible = true;
+        }
       }
+      for (const row of pet.parasites) {
+        flagSeenDate(row.date, anchors, peers((item) => item.parasites.map((entry) => entry.date)), departure);
+      }
+      void allDates;
     }
   }
 }
@@ -2064,24 +2117,35 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
     }
     const current = out[index];
     const papers = new Map<string, string>();
-    papers.set("export certificate", current.certificateValue ?? item.certificateValue ?? "—");
-    for (const findingItem of [current, item]) {
-      if (findingItem.earlierSource && findingItem.earlierValue) {
-        const sources = findingItem.earlierSource.split(",").map((part) => part.trim());
+    const remember = (findingItem: Finding) => {
+      if (findingItem.certificateValue) papers.set("export certificate", findingItem.certificateValue);
+      const source = findingItem.rightLabel || findingItem.earlierSource;
+      if (!source || !findingItem.earlierValue) return;
+      if (source.includes(",") || source.includes(" and ")) {
+        const names = source.split(/,| and /).map((part) => part.trim()).filter(Boolean);
         const values = findingItem.earlierValue.split(";").map((part) => part.trim());
-        sources.forEach((source, sourceIndex) => papers.set(source, values[sourceIndex] ?? values[0] ?? "—"));
+        names.forEach((name, nameIndex) => papers.set(canonicalPaper(name), values[nameIndex] ?? findingItem.earlierValue ?? "—"));
+        return;
       }
-    }
+      papers.set(canonicalPaper(source), findingItem.earlierValue);
+    };
+    remember(current);
+    remember(item);
     const pictures = [...(current.pictures ?? []), ...(item.pictures ?? []), ...pictureList(current), ...pictureList(item)];
     const uniquePictures = pictures.filter((picture, pictureIndex) => pictures.findIndex((other) => other.pageId === picture.pageId && other.label === picture.label) === pictureIndex);
     const printedDiff = [...papers.entries()].some(([paper, value]) => paper !== "CVS" && paper !== "cvs" && paper !== "export certificate" && value !== (current.certificateValue ?? ""));
     const severity = (current.severity === "problem" || item.severity === "problem") && printedDiff ? "problem" : "check";
-    const listed = [...papers.entries()].map(([paper, value]) => `${paperLabel(paper)}: ${value}`).join(". ");
+    const certificate = papers.get("export certificate") ?? current.certificateValue ?? "";
+    const listed = [...papers.entries()].map(([paper, value]) => {
+      const matches = paper !== "export certificate" && valuesMatch(item.field, certificate, value);
+      return `${paperLabel(paper)}: ${value}${matches ? " (matches)" : ""}`;
+    }).join(". ");
+    const distinct = [...new Set([...papers.values()].filter((value) => value && value !== "—"))];
     out[index] = {
       ...current,
       severity,
       earlierSource: [...papers.keys()].filter((paper) => paper !== "export certificate").join(", "),
-      earlierValue: [...papers.entries()].filter(([paper]) => paper !== "export certificate").map(([, value]) => value).join("; "),
+      earlierValue: distinct.filter((value) => value !== certificate).join("; ") || distinct[0] || null,
       pictures: uniquePictures,
       messageEn: sentence(severity === "check"
         ? `${item.petLabel}: Check this by eye. The ${item.field} is not the same on every paper. ${listed}.`
@@ -2106,8 +2170,82 @@ function withPictures(item: Finding): Finding {
   return { ...item, pictures: item.pictures ?? pictureList(item) };
 }
 
-function finish(findings: Finding[], pets: { label: string; microchip: string | null }[]): CheckResult {
-  findings = groupFieldFindings(groupSuspectValues(findings));
+function canonicalPaper(source: string): string {
+  const text = source.trim().toLowerCase();
+  if (text === "pet passport" || text === "passport") return "passport";
+  if (text === "cvs") return "CVS";
+  if (text.includes("certificate")) return "export certificate";
+  return source.trim();
+}
+
+function valuesMatch(field: string, left: string, right: string): boolean {
+  if (field === "microchip") return Boolean(normalizeChip(left) && normalizeChip(left) === normalizeChip(right));
+  if (field.includes("date") || field.includes("valid")) return Boolean(parseDate(left) && parseDate(left) === parseDate(right));
+  if (field.includes("batch")) return Boolean(normalizeBatch(left) && normalizeBatch(left) === normalizeBatch(right));
+  return sameText(left, right);
+}
+
+function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[] {
+  const seenValues = docs.flatMap((doc) => [
+    doc.owner, doc.consignee, doc.departureDate, doc.arrivalDate,
+    ...doc.pets.flatMap((pet) => [
+      pet.microchip, pet.breed, pet.sex, pet.species, pet.dateOfBirth, pet.name,
+      ...pet.rabies.flatMap((row) => [row.dateGiven, row.validUntil, row.batch, row.vaccineName, row.manufacturer]),
+      ...pet.otherVaccines.flatMap((row) => [row.dateGiven, row.validUntil, row.batch, row.vaccineName]),
+      ...pet.parasites.flatMap((row) => [row.date, row.product, row.manufacturer]),
+    ]),
+  ]);
+  return findings.map((item) => {
+    if (item.severity !== "problem") return item;
+    const involved = seenValues.filter((seenValue) => seenValue.value && (seenValue.value === item.certificateValue || seenValue.value === item.earlierValue || (item.earlierValue ?? "").split(";").map((part) => part.trim()).includes(seenValue.value)));
+    const printedSupport = involved.some((seenValue) => seenValue.value !== item.certificateValue && !seenValue.handwritten && seenValue.documentRole !== "cvs" && seenValue.confidence === "high" && seenValue.agreed === true && !seenValue.implausible);
+    const certificate = involved.find((seenValue) => seenValue.documentRole === "export_certificate" && seenValue.value === item.certificateValue);
+    const certificateOk = !certificate || (certificate.confidence === "high" && certificate.agreed === true && !certificate.implausible);
+    if (printedSupport && certificateOk) return item;
+    const messageEn = /check this by eye/i.test(item.messageEn) ? item.messageEn : item.messageEn.replace(/^([^:]+:\s*)?/, (lead) => `${lead}Check this by eye. `);
+    return { ...item, severity: "check" as const, messageEn: sentence(messageEn), pictures: item.pictures ?? pictureList({ ...item, severity: "check" }) };
+  });
+}
+
+function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
+  return findings.map((item) => {
+    if (!["rabies date", "rabies valid until", "rabies batch", "microchip"].includes(item.field)) return item;
+    if (item.severity !== "check" && item.severity !== "problem") return item;
+    const papers: { name: string; value: string; implausible: boolean }[] = [];
+    for (const doc of docs) {
+      if (!["export_certificate", "passport", "cvs", "permit"].includes(doc.role)) continue;
+      const pet = doc.pets[0];
+      if (!pet) continue;
+      const row = currentRabies([pet]).row;
+      const seenValue = item.field === "microchip" ? pet.microchip : item.field === "rabies batch" ? row?.batch : item.field === "rabies valid until" ? row?.validUntil : row?.dateGiven;
+      if (!seenValue?.value) continue;
+      papers.push({ name: doc.role === "export_certificate" ? "export certificate" : doc.role === "cvs" ? "CVS" : doc.role === "permit" ? "import permit" : doc.role, value: seenValue.value, implausible: Boolean(seenValue.implausible) });
+    }
+    if (papers.length < 2) return item;
+    const certificate = papers.find((paper) => paper.name === "export certificate")?.value ?? item.certificateValue ?? "";
+    const listed = papers.map((paper) => `${paperLabel(paper.name)}: ${paper.value}${paper.name !== "export certificate" && valuesMatch(item.field, certificate, paper.value) ? " (matches)" : ""}`).join(". ");
+    const misread = papers.some((paper) => paper.implausible);
+    const distinct = [...new Set(papers.map((paper) => paper.value))];
+    const dateBatch = item.field === "rabies batch" && papers.some((paper) => batchLooksLikeDate(paper.value));
+    const chipDiff = item.field === "microchip" ? Math.max(0, ...papers.filter((paper) => paper.name !== "export certificate" && !valuesMatch("microchip", certificate, paper.value)).map((paper) => digitDiffs(certificate, paper.value))) : 0;
+    const lead = item.severity === "problem" ? `${item.petLabel}:` : `${item.petLabel}: Check this by eye.`;
+    const detail = dateBatch
+      ? "The rabies batch was read as a date, not as the sticker code."
+      : chipDiff > 0 && chipDiff <= 2
+        ? `The handwriting reads ${digitWord(chipDiff)} differently.`
+        : `The ${item.field} is not the same on every paper.`;
+    return {
+      ...item,
+      certificateValue: certificate,
+      earlierValue: distinct.filter((value) => value !== certificate).join("; ") || null,
+      earlierSource: papers.filter((paper) => paper.name !== "export certificate").map((paper) => paper.name).join(", "),
+      messageEn: sentence(`${lead} ${misread ? "Likely misread year. " : ""}${detail} ${listed}.`),
+    };
+  });
+}
+
+function finish(findings: Finding[], pets: { label: string; microchip: string | null }[], docs: DocExtraction[] = []): CheckResult {
+  findings = applySeverityGate(relistPapers(groupFieldFindings(groupSuspectValues(findings)), docs), docs);
   const problems = findings.filter((item) => item.severity === "problem");
   const blockers = findings.filter((item) => item.severity === "unreadable" || item.severity === "missing" || item.severity === "check");
   let outcome: CheckResult["outcome"] = "all_good";

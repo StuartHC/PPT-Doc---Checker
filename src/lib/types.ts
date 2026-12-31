@@ -25,6 +25,7 @@ export interface Seen {
   reads?: string[];
   agreed?: boolean;
   handwritten?: boolean;
+  implausible?: boolean;
 }
 
 export interface VaccineRow {

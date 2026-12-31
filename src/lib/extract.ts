@@ -169,7 +169,7 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
       filename,
       ambiguous: page.ambiguous?.[key],
     });
-  return {
+  const mapped = {
     name: stamp(pet.name, "name"),
     microchip: stampChip(pet.microchip, page, documentId, role, filename),
     species: stamp(pet.species, "species"),
@@ -181,6 +181,23 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
     otherVaccines: mergeVaccines(pet.otherVaccines.map((row) => mapVaccine(row, page, documentId, role, filename))),
     parasites: mergeParasites(pet.parasites.map((row) => mapParasite(row, page, documentId, role, filename))),
   };
+  if (role !== "export_certificate") markSharedPageBatches([...mapped.rabies, ...mapped.otherVaccines]);
+  return mapped;
+}
+
+function markSharedPageBatches(rows: VaccineRow[]) {
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const left = (rows[i].batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const right = (rows[j].batch.value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+      if (!left || left !== right) continue;
+      const differentDate = parseDate(rows[i].dateGiven.value) && parseDate(rows[j].dateGiven.value) && parseDate(rows[i].dateGiven.value) !== parseDate(rows[j].dateGiven.value);
+      const differentVaccine = Boolean(rows[i].vaccineName.value && rows[j].vaccineName.value && rows[i].vaccineName.value !== rows[j].vaccineName.value);
+      if (!differentDate && !differentVaccine) continue;
+      rows[i].batch = { ...rows[i].batch, confidence: "low" };
+      rows[j].batch = { ...rows[j].batch, confidence: "low" };
+    }
+  }
 }
 
 function stampChip(value: string | null, page: PageRead, documentId: string, role: DocRole, filename: string): Seen {

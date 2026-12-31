@@ -14,7 +14,7 @@ export function pickCloseupRegion(regions: FieldRegion[] | undefined, field: str
   if (usable(exact)) return exact!;
   if (needle.includes("valid until") || needle.includes("valid-until")) {
     const rowBox = regions.find((item) => /rabies date|rabies row|rabies$/.test(item.field.toLowerCase()));
-    if (usable(rowBox)) return rowBox!;
+    if (usable(rowBox)) return { field: "rabies valid until", x: Math.max(0, rowBox!.x - 0.04), y: rowBox!.y, w: Math.min(1 - Math.max(0, rowBox!.x - 0.04), Math.max(rowBox!.w, 0.72)), h: rowBox!.h };
   }
   const kind = needle.includes("internal") ? "internal" : needle.includes("external") ? "external" : "";
   const specific = regions.find((item) => {

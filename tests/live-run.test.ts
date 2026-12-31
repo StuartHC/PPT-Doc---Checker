@@ -48,7 +48,7 @@ test("a batch that looks like a date is not compared as a mismatch", () => {
   const batchItems = result.findings.filter((item) => item.field === "rabies batch");
   assert.equal(batchItems.length, 1);
   assert.match(batchItems[0]?.messageEn ?? "", /sticker code/);
-  assert.equal(batchItems[0]?.earlierValue, null);
+  assert.match(batchItems[0]?.messageEn ?? "", /12L2027/);
   assert.equal(result.findings.some((item) => item.field === "rabies batch" && /passport and the CVS do not agree/.test(item.messageEn)), false);
 });
 
@@ -506,6 +506,87 @@ test("split certificate parasite lines become one dated entry", () => {
   ];
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.findings.some((item) => /parasite treatment on the export certificate could not be read confidently/.test(item.messageEn)), false);
+});
+
+test("handwritten or medium readings never become problems", () => {
+  const fields: Array<(documents: ReturnType<typeof cleanSet>) => void> = [
+    (documents) => { documents.find((item) => item.role === "cvs")!.pets[0].microchip = S("900111222333466", "cvs", "high"); },
+    (documents) => { documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].batch = S("ZZ99", "cvs", "high"); },
+    (documents) => { documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].dateGiven = S("01/12/2016", "cvs", "high"); },
+    (documents) => { documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high"); },
+    (documents) => { documents.find((item) => item.role === "passport")!.pets[0].breed = S("Beagle", "passport", "medium"); },
+    (documents) => { documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("ZZ99", "passport", "medium"); },
+  ];
+  for (const mutate of fields) {
+    const documents = cleanSet();
+    mutate(documents);
+    const result = compareShipment({ destination: "AE", documents });
+    assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+  }
+});
+
+test("a date ten years early on the CVS is a likely misread, not a problem", () => {
+  const documents = cleanSet();
+  const cvs = documents.find((item) => item.role === "cvs")!;
+  cvs.pets[0].rabies[0].dateGiven = S("01/12/2016", "cvs", "high");
+  cvs.pets[0].rabies[0].validUntil = S("01/12/2017", "cvs", "high");
+  cvs.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high");
+  cvs.pets[0].otherVaccines[0].dateGiven = S("01/12/2016", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+  assert.ok(result.findings.some((item) => /Likely misread year/.test(item.messageEn)));
+});
+
+test("a merged rabies date lists each paper once with its own value", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].dateGiven = S("04 DEC 2026", "passport", "high");
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].dateGiven = S("04/12/2016", "cvs", "high");
+  documents.find((item) => item.role === "export_certificate")!.pets[0].rabies[0].dateGiven = S("04/12/2026", "export_certificate", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "rabies date");
+  assert.equal((item?.messageEn.match(/Passport:/g) ?? []).length, 1);
+  assert.match(item?.messageEn ?? "", /Passport: 04 DEC 2026/);
+  assert.match(item?.messageEn ?? "", /CVS: 04\/12\/2016/);
+  assert.equal(/Passport and CVS/.test(item?.messageEn ?? ""), false);
+});
+
+test("the same passport batch on two dated rows is marked low", () => {
+  const extraction = extractionFromPages("passport", "passport", "passport.jpg", [{
+    pageNumber: 4,
+    pageId: "p4",
+    documentId: "passport",
+    readable: true,
+    orientation: "upright",
+    docKind: "passport",
+    historical: false,
+    certificateNumber: null,
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: "Alex Rivera",
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    notes: null,
+    fieldConfidence: {},
+    pets: [{
+      name: "Nala", microchip: "900111222333444", species: "dog", breed: "Labrador", sex: "Female", dateOfBirth: "01/02/2020", colour: "black",
+      rabies: [
+        { disease: "rabies", dateGiven: "01/12/2025", validUntil: "01/12/2026", vaccineName: "Nobivac", manufacturer: "MSD", batch: "LOT9", confidence: "high" },
+        { disease: "rabies", dateGiven: "01/12/2026", validUntil: "01/12/2027", vaccineName: "Rabisin", manufacturer: "Boehringer", batch: "LOT9", confidence: "high" },
+      ],
+      otherVaccines: [],
+      parasites: [],
+    }],
+  }]);
+  assert.equal(extraction.pets[0]?.rabies[0]?.batch.confidence, "low");
+  assert.equal(extraction.pets[0]?.rabies[1]?.batch.confidence, "low");
 });
 
 void (null as unknown as PageRead);
