@@ -118,6 +118,91 @@ test("repeated parasite rows merge by type and date", () => {
   assert.equal(extraction.pets[0]?.parasites.length, 2);
 });
 
+test("a parasite product one or two letters off is a warning when the date and maker match", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milproo", "cvs");
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].manufacturer = S("Maker", "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "internal parasite product");
+  assert.equal(item?.severity, "warning");
+});
+
+test("a close parasite product is still a warning when the maker is missing", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milpra", "cvs");
+  documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].manufacturer = S(null, "cvs");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "internal parasite product");
+  assert.equal(item?.severity, "warning");
+});
+
+test("duplicate vaccine rows and an unread extra batch are dropped", () => {
+  const extraction = extractionFromPages("cert", "export_certificate", "cert.jpg", [{
+    pageNumber: 1,
+    pageId: "p1",
+    documentId: "cert",
+    readable: true,
+    orientation: "upright",
+    docKind: "export_certificate",
+    historical: false,
+    certificateNumber: "ES111",
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: null,
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    notes: null,
+    fieldConfidence: {},
+    pets: [{
+      name: "Nala", microchip: "900111222333444", species: "dog", breed: "Labrador", sex: "Female", dateOfBirth: "01/02/2020", colour: "black",
+      rabies: [
+        { disease: "rabies", dateGiven: "01/12/2026", validUntil: "01/12/2027", vaccineName: "Nobivac", manufacturer: "MSD", batch: "AB-12", confidence: "high" },
+        { disease: "rabies", dateGiven: "01/12/2026", validUntil: "01/12/2027", vaccineName: "Nobivac", manufacturer: "MSD", batch: "AB12", confidence: "high" },
+        { disease: "rabies", dateGiven: null, validUntil: null, vaccineName: null, manufacturer: null, batch: null, confidence: "unreadable" },
+      ],
+      otherVaccines: [],
+      parasites: [],
+    }],
+  }]);
+  assert.equal(extraction.pets[0]?.rabies.length, 1);
+  assert.equal(extraction.pets[0]?.rabies[0]?.batch.value, "AB-12");
+});
+
+test("an unread extra rabies row does not hide a confident latest entry", () => {
+  const documents = cleanSet();
+  const passport = documents.find((item) => item.role === "passport")!;
+  passport.pets[0].rabies.push({
+    disease: "rabies",
+    dateGiven: S(null, "passport"),
+    validUntil: S(null, "passport"),
+    vaccineName: S(null, "passport"),
+    manufacturer: S(null, "passport"),
+    batch: S(null, "passport"),
+  });
+  const current = currentRabies(passport.pets);
+  assert.equal(current.unread, false);
+  assert.equal(current.row?.batch.value, "AB12");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "rabies" && item.severity === "unreadable"), false);
+});
+
+test("every finding message starts with a capital letter", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB13", "passport", "medium");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.ok(result.findings.length > 0);
+  assert.ok(result.findings.every((item) => /^[A-ZÁÉÍÓÚÑ]/.test(item.messageEn)));
+  assert.ok(result.findings.every((item) => /^[A-ZÁÉÍÓÚÑ]/.test(item.messageEs)));
+});
+
 test("a close product spelling with the same date is one warning", () => {
   const documents = cleanSet();
   documents.find((item) => item.role === "cvs")!.pets[0].parasites[0].product = S("Milpra", "cvs");

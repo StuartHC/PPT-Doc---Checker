@@ -124,14 +124,20 @@ function chipsCompatible(a: string, b: string): boolean {
 }
 
 export function mergeAnimalPages(pets: PetFields[], history = false): PetFields[] {
-  if (pets.length <= 1) return pets;
-  const chips = pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
+  const cleaned = pets.map((pet) => {
+    const copy = clonePetFields(pet);
+    copy.rabies = mergeVaccines(copy.rabies);
+    copy.otherVaccines = mergeVaccines(copy.otherVaccines);
+    return copy;
+  });
+  if (cleaned.length <= 1) return cleaned;
+  const chips = cleaned.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
   const unique = [...new Set(chips)];
   const hardConflict = unique.some((chip, index) => unique.slice(index + 1).some((other) => chip.length === 15 && other.length === 15 && chip !== other && levenshtein(chip, other) > 1));
-  if (hardConflict) return pets;
-  if (!history && unique.length > 1) return pets;
-  const merged = clonePetFields(pets.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? pets[0]);
-  for (const extra of pets) {
+  if (hardConflict) return cleaned;
+  if (!history && unique.length > 1) return cleaned;
+  const merged = clonePetFields(cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? cleaned[0]);
+  for (const extra of cleaned) {
     if (extra === merged) continue;
     absorbPet(merged, extra);
   }
@@ -289,7 +295,10 @@ export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
       return sameDisease && (sameDay || (batch && itemBatch === batch));
     });
     if (!existing) {
-      if (!row.batch.value && !row.dateGiven.value && out.some((item) => item.batch.value)) continue;
+      const sameDisease = out.filter((item) => diseaseGroup(item.disease) === diseaseGroup(row.disease) || (!item.disease && !row.disease));
+      const hasConfident = sameDisease.some((item) => (item.batch.value && confident(item.batch.confidence)) || (item.dateGiven.value && confident(item.dateGiven.confidence)));
+      const unreadExtra = (!row.batch.value || !confident(row.batch.confidence)) && (!row.dateGiven.value || !confident(row.dateGiven.confidence));
+      if (hasConfident && unreadExtra) continue;
       out.push(row);
       continue;
     }

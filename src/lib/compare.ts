@@ -840,7 +840,8 @@ function compareRequiredVaccines(findings: Finding[], label: string, pet: PetFie
   const needed = species === "cat" ? UAE_CAT_DISEASES : UAE_DOG_DISEASES;
   const rows = [...pet.otherVaccines, ...pet.rabies];
   for (const disease of needed) {
-    const row = rows.find((item) => diseaseKey(item.disease) === disease || diseaseKey(item.vaccineName.value) === disease);
+    const matches = rows.filter((item) => diseaseKey(item.disease) === disease || diseaseKey(item.vaccineName.value) === disease);
+    const row = matches.find((item) => item.dateGiven.value && confident(item.dateGiven.confidence)) ?? matches[0];
     if (!row || !row.dateGiven.value || !confident(row.dateGiven.confidence)) {
       findings.push(finding({
         severity: row ? "unreadable" : "problem",
@@ -950,10 +951,11 @@ function compareParasites(
           messageEs: `${label}: la fecha del tratamiento ${kind === "internal" ? "interno" : "externo"} no coincide con el CVS.`,
         }));
       }
-      if (exportRow.product.value && cvsRow.product.value && fold(exportRow.product.value) !== fold(cvsRow.product.value)) {
-        const closeName = similarText(exportRow.product.value, cvsRow.product.value) || levenshtein(fold(exportRow.product.value).replace(/ /g, ""), fold(cvsRow.product.value).replace(/ /g, "")) <= 2;
+      if (exportRow.product.value && cvsRow.product.value && !sameText(exportRow.product.value, cvsRow.product.value)) {
+        const closeName = levenshtein(fold(exportRow.product.value).replace(/ /g, ""), fold(cvsRow.product.value).replace(/ /g, "")) <= 2;
+        const makerSame = !exportRow.manufacturer.value || !cvsRow.manufacturer.value || sameText(exportRow.manufacturer.value, cvsRow.manufacturer.value);
         const strengthDiffers = strengthKey(exportRow.product.value) !== strengthKey(cvsRow.product.value) && Boolean(strengthKey(exportRow.product.value) || strengthKey(cvsRow.product.value));
-        const severity = strengthDiffers ? "check" : closeName && cvsDate === exportDate ? "warning" : differenceSeverity(exportRow.product, cvsRow.product);
+        const severity = strengthDiffers ? "check" : closeName && makerSame && cvsDate === exportDate ? "warning" : differenceSeverity(exportRow.product, cvsRow.product);
         findings.push(finding({
           severity,
           field: `${kind} parasite product`,
@@ -961,10 +963,14 @@ function compareParasites(
           certificateValue: exportRow.product.value,
           earlierValue: cvsRow.product.value,
           earlierSource: "CVS",
-          messageEn: severity === "check"
+          messageEn: severity === "warning"
+            ? `${label}: the ${kind} parasite product spelling is close but not the same.`
+            : severity === "check"
             ? `${label}: Check this by eye. The ${kind} parasite product on the certificate and the CVS do not agree.`
             : `${label}: the ${kind} parasite product does not match the CVS.`,
-          messageEs: severity === "check"
+          messageEs: severity === "warning"
+            ? `${label}: el producto antiparasitario está escrito de forma parecida, pero no igual.`
+            : severity === "check"
             ? `${label}: Revíselo a ojo. El producto antiparasitario no coincide entre el certificado y el CVS.`
             : `${label}: el producto antiparasitario no coincide con el CVS.`,
           pageId: exportRow.product.pageId,
@@ -1489,6 +1495,13 @@ function latestRabies(pets: PetFields[]): VaccineRow | null {
 
 export function currentRabies(pets: PetFields[]): { row: VaccineRow | null; unread: boolean } {
   const rows = pets.flatMap((pet) => pet.rabies).filter((row) => row.dateGiven.value || row.dateGiven.raw || row.batch.value || row.batch.raw);
+  while (rows.length > 1) {
+    const last = rows[rows.length - 1];
+    const unreadExtra = (!last.dateGiven.value || last.dateGiven.confidence === "unreadable") && (!last.batch.value || last.batch.confidence === "unreadable");
+    const earlierConfident = rows.slice(0, -1).some((row) => parseDate(row.dateGiven.value) && row.dateGiven.confidence !== "unreadable");
+    if (unreadExtra && earlierConfident) rows.pop();
+    else break;
+  }
   if (rows.length === 0) return { row: null, unread: false };
   const last = rows[rows.length - 1];
   if (!parseDate(last.dateGiven.value) || last.dateGiven.confidence === "unreadable") return { row: null, unread: true };
@@ -1872,10 +1885,10 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
       earlierSource: differing.map(([paper]) => paper).join(", "),
       earlierValue: differing.map(([paper, value]) => `${paper}: ${value}`).join("; "),
       certificateValue: certificate,
-      messageEn: oneDigit
+      messageEn: sentence(oneDigit
         ? `${item.petLabel}: Check this by eye. The ${differing[0][0]} handwriting reads one digit differently.`
-        : `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${certificate || "—"}. ${listed.join(". ")}.`,
-      messageEs: `${item.petLabel}: Revíselo a ojo. El microchip no coincide en todos los papeles.`,
+        : `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${certificate || "—"}. ${listed.join(". ")}.`),
+      messageEs: sentence(`${item.petLabel}: Revíselo a ojo. El microchip no coincide en todos los papeles.`),
     };
   }
   return out;

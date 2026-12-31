@@ -62,9 +62,18 @@ function vaccineFullness(row: PageVaccine): number {
 
 function mergeSameDate(rows: PageVaccine[]): PageVaccine[] {
   const out: PageVaccine[] = [];
+  const batchKey = (value: string | null | undefined) => (value ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "");
   for (const row of rows) {
-    const existing = out.find((item) => vaccineDisease(item) === vaccineDisease(row) && item.dateGiven && item.dateGiven === row.dateGiven);
+    const existing = out.find((item) => {
+      if (vaccineDisease(item) !== vaccineDisease(row)) return false;
+      const sameDay = Boolean(item.dateGiven && row.dateGiven && (item.dateGiven === row.dateGiven || (parseDate(item.dateGiven) && parseDate(item.dateGiven) === parseDate(row.dateGiven))));
+      const sameBatch = Boolean(batchKey(item.batch) && batchKey(item.batch) === batchKey(row.batch));
+      return sameDay || sameBatch;
+    });
     if (!existing) {
+      const hasConfident = out.some((item) => vaccineDisease(item) === vaccineDisease(row) && (item.batch || item.dateGiven) && item.confidence !== "unreadable" && item.confidence !== "low");
+      const unreadExtra = !row.batch && !row.dateGiven;
+      if (hasConfident && unreadExtra) continue;
       out.push(row);
       continue;
     }
