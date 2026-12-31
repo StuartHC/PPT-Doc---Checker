@@ -438,38 +438,83 @@ export async function readPageSync(args: {
     },
   };
   const started = Date.now();
-  let response: Response;
-  try {
-    response = await fetch(`${apiBase()}/chat/completions`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${apiKey() || "stand-in"}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(SYNC_READ_BUDGET_MS),
-    });
-  } catch (error) {
-    logEvent("sync_read", { status: "timeout_or_network", durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: safeError(error) });
-    throw Object.assign(new Error("The document reader did not finish this page in time."), { errorType: "timeout", httpStatus: 0 });
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 1000 * 2 ** (attempt - 1)));
+    let response: Response;
+    try {
+      response = await fetch(`${apiBase()}/chat/completions`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${apiKey() || "stand-in"}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ ...body, stream: true }),
+        signal: AbortSignal.timeout(SYNC_READ_BUDGET_MS),
+      });
+    } catch (error) {
+      lastStatus = 0;
+      logEvent("sync_read", { status: "timeout_or_network", durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: safeError(error) });
+      if (attempt < 2) continue;
+      throw Object.assign(new Error("The document reader did not finish this page in time."), { errorType: "timeout", httpStatus: 0 });
+    }
+    lastStatus = response.status;
+    if (response.status === 502 || response.status === 504) {
+      await response.text();
+      logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: `reader status ${response.status}` });
+      if (attempt < 2) continue;
+      throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+    }
+    if (!response.ok) {
+      await response.text();
+      logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: `reader status ${response.status}` });
+      throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+    }
+    const payload = await readCompletionPayload(response);
+    const parsed = parseJson(payload.text);
+    logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber });
+    return {
+      page: normalizePage(parsed, args),
+      httpStatus: response.status,
+      promptTokens: payload.promptTokens,
+      completionTokens: payload.completionTokens,
+    };
   }
-  if (!response.ok) {
-    await response.text();
-    logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: `reader status ${response.status}` });
-    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  throw Object.assign(new Error(`Document reader failed (${lastStatus || 504}).`), { errorType: "http_error", httpStatus: lastStatus || 504 });
+}
+
+async function readCompletionPayload(response: Response): Promise<{ text: string; promptTokens: number | null; completionTokens: number | null }> {
+  const raw = await response.text();
+  if (!raw.includes("data:")) {
+    const payload = JSON.parse(raw) as {
+      choices?: { message?: { content?: string | null } }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    return {
+      text: payload.choices?.[0]?.message?.content ?? "",
+      promptTokens: payload.usage?.prompt_tokens ?? null,
+      completionTokens: payload.usage?.completion_tokens ?? null,
+    };
   }
-  const payload = await response.json() as {
-    choices?: { message?: { content?: string | null } }[];
-    usage?: { prompt_tokens?: number; completion_tokens?: number };
-  };
-  const parsed = parseJson(payload.choices?.[0]?.message?.content ?? "");
-  logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber });
-  return {
-    page: normalizePage(parsed, args),
-    httpStatus: response.status,
-    promptTokens: payload.usage?.prompt_tokens ?? null,
-    completionTokens: payload.usage?.completion_tokens ?? null,
-  };
+  let text = "";
+  let promptTokens: number | null = null;
+  let completionTokens: number | null = null;
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    const chunk = JSON.parse(data) as {
+      choices?: { delta?: { content?: string | null }; message?: { content?: string | null } }[];
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+    };
+    text += chunk.choices?.[0]?.delta?.content ?? chunk.choices?.[0]?.message?.content ?? "";
+    if (chunk.usage) {
+      promptTokens = chunk.usage.prompt_tokens ?? promptTokens;
+      completionTokens = chunk.usage.completion_tokens ?? completionTokens;
+    }
+  }
+  return { text, promptTokens, completionTokens };
 }
 
 export async function pollDeferredRead(

@@ -4,7 +4,7 @@ import { logEvent, safeError } from "@/lib/log";
 import { getCheck, readNextPage } from "@/lib/store";
 
 export const runtime = "nodejs";
-export const maxDuration = 30;
+export const maxDuration = 120;
 
 export async function POST(request: Request, context: { params: Promise<{ id: string }> }) {
   const blocked = refuseCrossSite(request);
@@ -54,24 +54,34 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       [id],
     );
   }
-  try {
-    const result = await readNextPage(id, identity.stage, body.pageId);
-    const durationMs = Date.now() - routeStarted;
-    logEvent("read_route", {
-      durationMs,
-      done: result.done,
-      waiting: Boolean(result.waiting),
-      pagesDone: result.pagesDone ?? 0,
-      pagesTotal: result.pagesTotal ?? 0,
-    });
-    return json({ ...result, routeMs: durationMs });
-  } catch (error) {
-    logEvent("read_route", {
-      status: "error",
-      durationMs: Date.now() - routeStarted,
-      modelError: safeError(error),
-    });
-    const message = error instanceof Error ? error.message : "Could not read the next page.";
-    return json({ error: message }, 500);
-  }
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      const beat = setInterval(() => controller.enqueue(encoder.encode(" ")), 4000);
+      try {
+        const result = await readNextPage(id, identity.stage, body.pageId);
+        const durationMs = Date.now() - routeStarted;
+        logEvent("read_route", {
+          durationMs,
+          done: result.done,
+          waiting: Boolean(result.waiting),
+          pagesDone: result.pagesDone ?? 0,
+          pagesTotal: result.pagesTotal ?? 0,
+        });
+        controller.enqueue(encoder.encode(JSON.stringify({ ...result, routeMs: durationMs })));
+      } catch (error) {
+        logEvent("read_route", {
+          status: "error",
+          durationMs: Date.now() - routeStarted,
+          modelError: safeError(error),
+        });
+        const message = error instanceof Error ? error.message : "Could not read the next page.";
+        controller.enqueue(encoder.encode(JSON.stringify({ error: message })));
+      } finally {
+        clearInterval(beat);
+        controller.close();
+      }
+    },
+  });
+  return new Response(stream, { headers: { "content-type": "application/json", "cache-control": "private, no-store" } });
 }

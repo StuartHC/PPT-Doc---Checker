@@ -87,6 +87,7 @@ export function Checker({ checkId }: { checkId?: string }) {
   const [listLoaded, setListLoaded] = useState(false);
   const [canRetryRead, setCanRetryRead] = useState(false);
   const readLoop = useRef(false);
+  const readAgain = useRef(false);
   const pendingRoute504 = useRef(0);
 
   useEffect(() => {
@@ -126,8 +127,9 @@ export function Checker({ checkId }: { checkId?: string }) {
     }
     const data = await res.json() as Detail;
     setDetail(data);
-    const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status));
-    if (data.check.status === "reading" && unfinished && readerReady && !readLoop.current) void readAll(false);
+    const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status))
+      || data.documents.some((doc) => doc.read_status === "pending" || doc.read_status === "preparing");
+    if (unfinished && readerReady && !readLoop.current) void readAll(false);
   }
 
   function toggleLang() {
@@ -222,7 +224,11 @@ export function Checker({ checkId }: { checkId?: string }) {
   }
 
   async function readAll(retry = false) {
-    if (!checkId || readLoop.current) return;
+    if (!checkId) return;
+    if (readLoop.current) {
+      readAgain.current = true;
+      return;
+    }
     readLoop.current = true;
     setError("");
     setCanRetryRead(false);
@@ -269,7 +275,7 @@ export function Checker({ checkId }: { checkId?: string }) {
         }
         if (pendingRoute504.current > 0 && res.ok) pendingRoute504.current = 0;
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
+        if (!res.ok || data.error) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
         const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
         setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
         await refreshDetail(checkId);
@@ -290,6 +296,10 @@ export function Checker({ checkId }: { checkId?: string }) {
       await refreshDetail(checkId);
     } finally {
       readLoop.current = false;
+      if (readAgain.current) {
+        readAgain.current = false;
+        void readAll(false);
+      }
     }
   }
 

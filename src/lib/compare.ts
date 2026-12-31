@@ -18,6 +18,9 @@ import {
   sameDate,
   sameText,
   batchLooksLikeDate,
+} from "./normalize";
+import { looksLikeBreed } from "./verify";
+import {
   sexGroup,
   levenshtein,
   similarText,
@@ -116,6 +119,8 @@ export function compareShipment(input: CompareInput): CheckResult {
   noteChipConflict(findings, exportDoc, "export certificate", "certificado de exportación");
   noteCertificateConsistency(findings, exportDoc, [passportDoc, cvsDoc, permitDoc]);
 
+  const certificateUnread = (input.uploaded ?? []).some((doc) => doc.role === "export_certificate" && (doc.unreadPages?.length ?? 0) > 0)
+    || exportDoc.unreadablePages.length > 0;
   const exportPets = exportDoc.pets.length ? exportDoc.pets : [blankPet()];
   const earlierPets = collectEarlierPets(passportDoc, cvsDoc, permitDoc);
   const used = new Set<number>();
@@ -138,6 +143,7 @@ export function compareShipment(input: CompareInput): CheckResult {
       history,
       uae,
       departureDate: firstDate(exportDoc.departureDate, awbDoc?.departureDate),
+      certificateUnread,
     });
   });
 
@@ -161,8 +167,9 @@ function comparePet(args: {
   history: DocExtraction[];
   uae: boolean;
   departureDate: string | null;
+  certificateUnread: boolean;
 }) {
-  const { findings, label, exportPet, exportDoc, earlier, passportDoc, cvsDoc, permitDoc, uae, departureDate } = args;
+  const { findings, label, exportPet, exportDoc, earlier, passportDoc, cvsDoc, permitDoc, uae, departureDate, certificateUnread } = args;
   const passportPet = passportDoc ? findPet(passportDoc, exportPet) : null;
   const cvsPet = cvsDoc ? findPet(cvsDoc, exportPet) : null;
   const permitPet = permitDoc ? findPet(permitDoc, exportPet) : null;
@@ -211,7 +218,7 @@ function comparePet(args: {
   void earlier;
 
   if (uae) {
-    compareRequiredVaccines(findings, label, exportPet, departureDate);
+    compareRequiredVaccines(findings, label, exportPet, departureDate, certificateUnread);
     compareParasites(findings, label, exportPet, cvsPet, passportPet, departureDate);
   } else {
     compareParasitesLoose(findings, label, exportPet, cvsPet, passportPet);
@@ -709,6 +716,10 @@ function compareIdentityAgainst(
 
 function compareBreedAgainst(findings: Finding[], label: string, exportSeen: Seen, earlier: Seen | undefined, source: string) {
   if (!earlier?.value) return;
+  if (!looksLikeBreed(earlier.value)) {
+    compareBreed(findings, label, exportSeen, earlier, source);
+    return;
+  }
   compareBreed(findings, label, exportSeen, earlier, source);
 }
 
@@ -775,6 +786,12 @@ function compareIdentity(
 }
 
 function compareBreed(findings: Finding[], label: string, exportSeen: Seen, earlier: Seen | undefined, source = "passport") {
+  if (earlier?.value && !looksLikeBreed(earlier.value)) {
+    earlier = { ...earlier, value: null, confidence: "unreadable" };
+  }
+  if (exportSeen.value && !looksLikeBreed(exportSeen.value)) {
+    exportSeen = { ...exportSeen, value: null, confidence: "unreadable" };
+  }
   if (!exportSeen.value || !confident(exportSeen.confidence)) {
     findings.push(unreadableField(label, "breed", "raza", exportSeen));
     return;
@@ -1007,7 +1024,17 @@ function compareRabies(
   }
 }
 
-function compareRequiredVaccines(findings: Finding[], label: string, pet: PetFields, departureDate: string | null) {
+function compareRequiredVaccines(findings: Finding[], label: string, pet: PetFields, departureDate: string | null, certificateUnread = false) {
+  if (certificateUnread) {
+    findings.push(finding({
+      severity: "unreadable",
+      field: "vaccinations",
+      petLabel: label,
+      messageEn: `${label}: vaccinations on the export certificate could not be read, so the UAE vaccine list cannot be confirmed.`,
+      messageEs: `${label}: no se pudieron leer las vacunas del certificado, así que no se puede confirmar la lista exigida por EAU.`,
+    }));
+    return;
+  }
   const certificateRead = Boolean(
     (pet.microchip.value && confident(pet.microchip.confidence))
     || pet.rabies.length
