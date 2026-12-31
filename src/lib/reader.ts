@@ -14,6 +14,7 @@ Rules:
 - Vaccine stickers count. Copy the batch, manufacturer and vaccine name from the sticker that sits in that same row. Each sticker's batch belongs only to its own row. Never copy a batch from another row, even if the sticker is nearby. The batch or lot is the code printed on the sticker, never the expiry date or expiry month. Do not move a sticker onto the row above or below. If one row shows two different vaccine names, copy both and do not choose one.
 - Parasite treatments: return one entry per product. Each entry has the product name, strength, ingredients, maker and date together. Do not split ingredients, a repeated ADMINISTRADO line, or the same product into extra entries.
 - Set handwritten true if the values on this page are handwritten rather than printed or typed.
+- On every paper type, copy the pet name, breed, sex and date of birth as separate fields. The breed is the breed or cross, never the pet's name. If the page shows a name but no breed, leave breed null.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.

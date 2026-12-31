@@ -290,6 +290,10 @@ export function sanitizePage(page: PageRead): PageRead {
     pet.microchip = chip.unread ? null : chip.value;
     if (chip.unread) next.fieldConfidence.microchip = "unreadable";
     else if (chip.flagged) next.fieldConfidence.microchip = "low";
+    if (pet.breed && pet.name && pet.breed.trim().toLowerCase() === pet.name.trim().toLowerCase()) {
+      pet.breed = null;
+      next.fieldConfidence.breed = "unreadable";
+    }
     const born = acceptDate(pet.dateOfBirth);
     if (pet.dateOfBirth && born.unread) {
       pet.dateOfBirth = null;

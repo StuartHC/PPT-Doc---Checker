@@ -380,22 +380,31 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
     const taken = new Set(existingNumbers.map((row) => row.page_number));
     let pageNumber = 1;
     while (taken.has(pageNumber) && pageNumber <= need) pageNumber += 1;
+    if (pageNumber > need) {
+      await sql(`update documents set read_status = 'pending' where id = $1`, [doc.id]);
+      continue;
+    }
     const started = Date.now();
     const rendered = await renderUploadPage(bytes, stored.mime, stored.filename, pageNumber);
-    await sql(
+    const inserted = await sql<{ id: string }>(
       `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status)
        values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
-       on conflict (document_id, page_number) do nothing`,
+       on conflict (document_id, page_number) do nothing
+       returning id`,
       [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer],
     );
     logEvent("prepare_page", {
-      status: "ok",
+      status: inserted.length ? "ok" : "exists",
       durationMs: Date.now() - started,
       pageNumber,
       role: doc.role,
     });
-    const prepared = have + 1;
-    if (prepared >= need) await sql(`update documents set read_status = 'pending' where id = $1`, [doc.id]);
+    const present = await sql<{ n: string }>(
+      `select count(distinct page_number)::text as n from pages where document_id = $1 and page_number between 1 and $2`,
+      [doc.id, need],
+    );
+    if (Number(present[0]?.n ?? 0) >= need) await sql(`update documents set read_status = 'pending' where id = $1`, [doc.id]);
+    if (!inserted.length) continue;
     return { done: false, documentId: doc.id, filename: doc.filename, pageNumber, pageCount: need };
   }
   return { done: true };

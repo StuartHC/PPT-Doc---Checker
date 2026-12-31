@@ -73,7 +73,7 @@ test("an unread required page never gives a green light", () => {
     uploaded: [{ role: "passport", read: true, filename: "passport.pdf", unreadPages: [2] }],
   });
   assert.equal(result.outcome, "needs_look");
-  assert.ok(result.findings.some((item) => /passport\.pdf: page 2 still needs to be read/i.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => /passport\.pdf: Page 2 could not be read/i.test(item.messageEn)));
 });
 
 test("an air waybill label is never returned as a destination", () => {

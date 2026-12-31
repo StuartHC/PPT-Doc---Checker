@@ -96,8 +96,8 @@ export function compareShipment(input: CompareInput): CheckResult {
     findings.push(finding({
       severity: "unreadable",
       field: "page",
-      messageEn: `${doc.filename}: page ${doc.unreadPages.join(", ")} still needs to be read.`,
-      messageEs: `${doc.filename}: falta leer la página ${doc.unreadPages.join(", ")}.`,
+      messageEn: `${doc.filename}: ${pageList(doc.unreadPages)} could not be read.`,
+      messageEs: `${doc.filename}: no se pudo leer ${pageList(doc.unreadPages)}.`,
     }));
   }
 
@@ -245,7 +245,7 @@ function compareShipmentFields(
     }
     compareAirport(findings, "destination airport", "aeropuerto de destino", exportDoc.destinationAirport, awbDoc.destinationAirport);
     compareAirport(findings, "departure airport", "aeropuerto de salida", exportDoc.departureAirport, awbDoc.departureAirport, false);
-    compareOwner(findings, exportDoc.consignee, awbDoc.consignee, "air waybill");
+    noteAwbConsignee(findings, exportDoc.consignee, awbDoc.consignee);
   } else {
     missingValue(findings, "AWB number", "número de AWB", exportDoc.awbNumber, "air waybill");
   }
@@ -988,7 +988,22 @@ function compareRabies(
   compareDateField(findings, label, "rabies date", "fecha de rabia", exportRabies.dateGiven, earlier.dateGiven, true, source);
   compareDateField(findings, label, "rabies valid until", "rabia válida hasta", exportRabies.validUntil, earlier.validUntil, true, source);
   compareBatch(findings, label, exportRabies.batch, earlier.batch, source);
-  compareProduct(findings, label, "rabies vaccine", "vacuna de rabia", exportRabies.vaccineName, earlier.vaccineName, source);
+  if (earlier.vaccineName.confidence === "low" && earlier.vaccineName.value && !/rabies|rabia/i.test(earlier.vaccineName.value)) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies vaccine",
+      petLabel: label,
+      certificateValue: exportRabies.vaccineName.value,
+      earlierValue: earlier.vaccineName.value,
+      earlierSource: source,
+      messageEn: `${label}: Check this by eye. The rabies vaccine on the ${source} looks like a row mix-up.`,
+      messageEs: `${label}: Revíselo a ojo. La vacuna de rabia en ${source} parece de otra fila.`,
+      pageId: exportRabies.vaccineName.pageId,
+      earlierPageId: earlier.vaccineName.pageId,
+    }));
+  } else {
+    compareProduct(findings, label, "rabies vaccine", "vacuna de rabia", exportRabies.vaccineName, earlier.vaccineName, source);
+  }
   compareProduct(findings, label, "rabies manufacturer", "laboratorio de rabia", exportRabies.manufacturer, earlier.manufacturer, source);
 
   const validUntil = parseDate(exportRabies.validUntil.value);
@@ -1637,7 +1652,10 @@ function compareOwners(findings: Finding[], exportSeen: Seen, sources: { seen: S
     field: "owner",
     certificateValue: exportName,
     earlierValue: notes.join("; "),
-    earlierSource: sources.map((item) => item.source).join(", "),
+    earlierSource: sources.filter((item) => {
+      const relation = ownerRelation(exportSeen.value ?? "", item.seen.value ?? "");
+      return relation !== "same" && relation !== "contained";
+    }).map((item) => item.source).join(", "),
     messageEn: severity === "warning"
       ? `The owner names are close but not written the same. Certificate: ${exportName}. ${notes.join(". ")}.`
       : `Check this by eye. The owner names do not agree. Certificate: ${exportName}. ${notes.join(". ")}.`,
@@ -1659,76 +1677,32 @@ function ownerRelation(left: string, right: string): "same" | "contained" | "clo
   return "different";
 }
 
-function compareOwner(findings: Finding[], exportSeen: Seen, earlier: Seen, source: string) {
-  if (!exportSeen.value || !earlier.value) return;
-  if (ownerRelation(exportSeen.value, earlier.value) === "same" || ownerRelation(exportSeen.value, earlier.value) === "contained") return;
-  const exportName = ownerNames(exportSeen.value).join(" | ") || ownerNameOnly(exportSeen.value);
-  const earlierName = ownerNames(earlier.value).join(" | ") || ownerNameOnly(earlier.value);
-  if (!confident(exportSeen.confidence) || !confident(earlier.confidence)) {
-    findings.push(finding({
-      severity: "check",
-      field: "owner",
-      certificateValue: exportName,
-      earlierValue: earlierName,
-      earlierSource: source,
-      messageEn: `Check this by eye. The owner name could not be read confidently on the certificate or ${source}. Certificate: ${exportName}. ${source}: ${earlierName}.`,
-      messageEs: `Revíselo a ojo. No se pudo leer con seguridad el nombre del propietario en el certificado o en ${source}. Certificado: ${exportName}. ${source}: ${earlierName}.`,
-      pageId: exportSeen.pageId,
-      earlierPageId: earlier.pageId,
-    }));
-    return;
-  }
-  const earlierParts = ownerNames(earlier.value);
-  const exportParts = ownerNames(exportSeen.value);
-  const matched = exportParts.some((left) => earlierParts.some((right) => nameTokens(left).join(" ") === nameTokens(right).join(" ")));
-  if (matched) return;
-  const firstNameOnly = exportParts.some((left) => earlierParts.some((right) => {
-    const a = nameTokens(left);
-    const b = nameTokens(right);
-    return Boolean(a[0] && b[0] && a[0] === b[0] && a.join(" ") !== b.join(" "));
-  }));
-  if (firstNameOnly) {
-    findings.push(finding({
-      severity: "warning",
-      field: "owner",
-      certificateValue: exportName,
-      earlierValue: earlierName,
-      earlierSource: source,
-      messageEn: `One listed owner shares a first name, but the full names do not match. Certificate: ${exportName}. ${source}: ${earlierName}.`,
-      messageEs: `Un propietario indicado comparte el nombre, pero los nombres completos no coinciden. Certificado: ${exportName}. ${source}: ${earlierName}.`,
-    }));
-    return;
-  }
-  const a = nameTokens(exportSeen.value);
-  const b = nameTokens(earlier.value);
-  if (a.join(" ") === b.join(" ")) return;
-  if (!namesClearlyDiffer(exportSeen.value, earlier.value)) {
-    findings.push(finding({
-      severity: "warning",
-      field: "owner",
-      certificateValue: exportName,
-      earlierValue: earlierName,
-      earlierSource: source,
-      messageEn: `The owner name is written differently. Certificate: ${exportName}. ${source}: ${earlierName}.`,
-      messageEs: `El nombre del propietario está escrito de otra forma. Certificado: ${exportName}. ${source}: ${earlierName}.`,
-    }));
-    return;
-  }
-  const severity = differenceSeverity(exportSeen, earlier);
+function pageList(pages: number[]): string {
+  const unique = [...new Set(pages)].sort((a, b) => a - b);
+  if (unique.length === 1) return `Page ${unique[0]}`;
+  if (unique.length === 2) return `Pages ${unique[0]} and ${unique[1]}`;
+  return `Pages ${unique.slice(0, -1).join(", ")} and ${unique[unique.length - 1]}`;
+}
+
+function looksLikePerson(value: string): boolean {
+  const text = value.toLowerCase();
+  if (/\b(llc|ltd|limited|company|co\.|cargo|logistics|freight|shipping|agent|trading|llc)\b/.test(text)) return false;
+  const tokens = nameTokens(value);
+  return tokens.length >= 2 && tokens.length <= 4;
+}
+
+function noteAwbConsignee(findings: Finding[], exportSeen: Seen, consignee: Seen) {
+  if (!exportSeen.value || !consignee.value) return;
+  if (!looksLikePerson(consignee.value)) return;
+  if (ownerRelation(exportSeen.value, consignee.value) !== "different") return;
   findings.push(finding({
-    severity,
+    severity: "warning",
     field: "owner",
-    certificateValue: exportName,
-    earlierValue: earlierName,
-    earlierSource: source,
-    messageEn: severity === "check"
-      ? `Check this by eye. The owner names do not agree. Certificate: ${exportName}. ${source}: ${earlierName}.`
-      : `The owner name does not match. Certificate: ${exportName}. ${source}: ${earlierName}.`,
-    messageEs: severity === "check"
-      ? `Revíselo a ojo. Los nombres del propietario no coinciden. Certificado: ${exportName}. ${source}: ${earlierName}.`
-      : `El nombre del propietario no coincide. Certificado: ${exportName}. ${source}: ${earlierName}.`,
-    pageId: exportSeen.pageId,
-    earlierPageId: earlier.pageId,
+    certificateValue: ownerNameOnly(exportSeen.value),
+    earlierValue: ownerNameOnly(consignee.value),
+    earlierSource: "air waybill",
+    messageEn: `The air waybill consignee looks like a different person. Certificate: ${ownerNameOnly(exportSeen.value)}. Air waybill: ${ownerNameOnly(consignee.value)}.`,
+    messageEs: `El destinatario del conocimiento aéreo parece otra persona.`,
   }));
 }
 
@@ -2174,6 +2148,12 @@ function prepareDocuments(documents: DocExtraction[]): DocExtraction[] {
     for (const pet of doc.pets) {
       markPaper(pet, doc.role === "cvs");
       pet.parasites = mergeSplitParasites(pet.parasites);
+      for (const row of pet.rabies) {
+        const name = row.vaccineName.value ?? "";
+        if (name && !/rabies|rabia/i.test(name) && /\b(dhppi|dhpp|dapp|distemper|parvo|l4|leptospira)\b/i.test(name)) {
+          row.vaccineName = { ...row.vaccineName, confidence: "low" };
+        }
+      }
     }
   }
   flagImplausibleDates(prepared, departure);

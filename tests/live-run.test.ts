@@ -695,4 +695,62 @@ test("a correct earlier date is not marked as a misread year", () => {
   assert.equal(passport.pets[0].parasites[0].date.confidence, "high");
 });
 
+test("an air waybill company consignee is not compared as the owner", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "awb")!.consignee = S("Gulf Pet Logistics LLC", "awb");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "owner" && /air waybill/i.test(item.earlierSource ?? "")), false);
+  assert.equal(result.findings.some((item) => item.field === "owner" && item.severity === "problem"), false);
+});
+
+test("a rabies row read as a combination vaccine is check by eye", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "cvs")!.pets[0].rabies[0].vaccineName = S("Nobivac DHPPi", "cvs", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "rabies vaccine");
+  assert.equal(item?.severity, "check");
+  assert.match(item?.messageEn ?? "", /row mix-up/);
+});
+
+test("unread page numbers are listed once", () => {
+  const result = compareShipment({
+    destination: "AE",
+    documents: cleanSet(),
+    uploaded: [{ role: "passport", read: true, filename: "passport.pdf", unreadPages: [3, 3, 7, 9] }],
+  });
+  const item = result.findings.find((finding) => finding.field === "page" && /passport\.pdf/i.test(finding.messageEn));
+  assert.equal(item?.messageEn, "Passport.pdf: Pages 3, 7 and 9 could not be read.");
+});
+
+test("a breed that is only the pet name is not accepted", async () => {
+  const { sanitizePage } = await import("../src/lib/verify");
+  const page = sanitizePage({
+    pageNumber: 1,
+    pageId: "p1",
+    documentId: "permit",
+    readable: true,
+    orientation: "upright",
+    docKind: "permit",
+    historical: false,
+    certificateNumber: null,
+    awbNumber: null,
+    departureDate: null,
+    arrivalDate: null,
+    departureAirport: null,
+    destinationAirport: null,
+    destinationCountry: null,
+    consignee: null,
+    consignor: null,
+    owner: null,
+    permitNumber: null,
+    permitValidFrom: null,
+    permitValidUntil: null,
+    permitPort: null,
+    notes: null,
+    fieldConfidence: { breed: "high" },
+    pets: [{ name: "Nala", microchip: "900111222333444", species: "dog", breed: "Nala", sex: "Female", dateOfBirth: "01/02/2020", colour: null, rabies: [], otherVaccines: [], parasites: [] }],
+  });
+  assert.equal(page.pets[0]?.breed, null);
+});
+
 void (null as unknown as PageRead);
