@@ -105,6 +105,7 @@ const en = {
   readPages: "Pages",
   readSlowest: "slowest",
   readTotal: "total",
+  readWall: "wall",
 };
 
 const es: typeof en = {
@@ -212,6 +213,7 @@ const es: typeof en = {
   readPages: "Páginas",
   readSlowest: "la más lenta",
   readTotal: "total",
+  readWall: "reloj",
 };
 
 export function t(lang: Lang) {

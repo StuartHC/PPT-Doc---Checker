@@ -137,11 +137,13 @@ export function Checker({ checkId }: { checkId?: string }) {
     if (unfinished && readerReady && !readLoop.current) void readAll(false);
     const hold = data.pages.filter((page) => page.read_status === "hold");
     const holdKey = hold.map((page) => page.id).join(",");
-    if (holdKey && pickedReady.current !== holdKey) {
+    if (holdKey) {
+      const holdIds = new Set(hold.map((page) => page.id));
+      setPickedPages((current) => current.filter((id) => holdIds.has(id)));
       pickedReady.current = holdKey;
-      setPickedPages([]);
+    } else {
+      pickedReady.current = "";
     }
-    if (!holdKey) pickedReady.current = "";
   }
 
   function toggleLang() {
@@ -274,68 +276,76 @@ export function Checker({ checkId }: { checkId?: string }) {
     setCanRetryRead(false);
     let guard = 0;
     try {
-      while (guard < 120) {
-        guard += 1;
-        setBusy(copy.preparing);
-        const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
-        const prep = await prepared.json().catch(() => ({}));
-        if (prepared.status === 504 || prepared.status === 502) {
-          pendingRoute504.current += 1;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          continue;
+      let preparedDone = false;
+      const prepareLoop = (async () => {
+        let prepareGuard = 0;
+        while (prepareGuard < 120) {
+          prepareGuard += 1;
+          const prepared = await fetch(`/api/checks/${checkId}/prepare`, { method: "POST" });
+          const prep = await prepared.json().catch(() => ({}));
+          if (prepared.status === 504 || prepared.status === 502) {
+            pendingRoute504.current += 1;
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+            continue;
+          }
+          if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
+          if (!prep.done) {
+            setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
+            continue;
+          }
+          break;
         }
-        if (!prepared.ok) throw new Error(prep.error || copy.readStopped);
-        if (!prep.done) {
-          setBusy(`${copy.preparing} ${prep.filename ?? ""} · ${copy.page} ${prep.pageNumber ?? ""} / ${prep.pageCount ?? ""}`);
-          await refreshDetail(checkId);
-          continue;
-        }
-        break;
-      }
+        preparedDone = true;
+      })();
+      const inFlight = new Set<string>();
+      const failures: { filename: string; pageNumber: number; error: string }[] = [];
       guard = 0;
       while (guard < 2500) {
         guard += 1;
         setBusy(copy.reading);
-        let res: Response;
-        try {
-          res = await fetch(`/api/checks/${checkId}/read`, {
+        const detailRes = await fetch(`/api/checks/${checkId}`);
+        const detailBody = await detailRes.json().catch(() => ({}));
+        const pages = (detailBody.pages ?? []) as PageInfo[];
+        const preparing = !preparedDone || (detailBody.documents ?? []).some((doc: { read_status: string }) => doc.read_status === "preparing");
+        const pendingPages = pages.filter((page) => (page.read_status === "pending" || (["reading", "second", "third"].includes(page.read_status) && !inFlight.has(page.id))) && !inFlight.has(page.id));
+        for (const page of pendingPages) {
+          inFlight.add(page.id);
+          void fetch(`/api/checks/${checkId}/read`, {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ retry: retry && guard === 1, route504: pendingRoute504.current }),
+            body: JSON.stringify({ pageId: page.id, retry: retry && guard === 1, route504: pendingRoute504.current }),
+          }).then(async (res) => {
+            if (res.status === 504 || res.status === 502) pendingRoute504.current += 1;
+            const data = await res.json().catch(() => ({}));
+            if (data.failures?.length) failures.push(...data.failures);
+            if (!res.ok || data.error) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
+          }).catch((error) => {
+            failures.push({ filename: page.id, pageNumber: page.page_number, error: error instanceof Error ? error.message : copy.readStopped });
+          }).finally(() => {
+            inFlight.delete(page.id);
           });
-        } catch {
-          pendingRoute504.current += 1;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          continue;
         }
-        if (res.status === 504 || res.status === 502) {
-          pendingRoute504.current += 1;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-          continue;
-        }
-        if (pendingRoute504.current > 0 && res.ok) pendingRoute504.current = 0;
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.error) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
-        const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
-        setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
         await refreshDetail(checkId);
-        if (data.done === true) {
-          if (data.failures?.length) {
+        const latest = await fetch(`/api/checks/${checkId}`);
+        const body = await latest.json().catch(() => ({}));
+        const latestPages = (body.pages ?? []) as PageInfo[];
+        const still = latestPages.some((page) => ["pending", "orienting", "reading", "second", "third"].includes(page.read_status)) || inFlight.size > 0 || preparing;
+        const doneCount = latestPages.filter((page) => page.read_status === "read").length;
+        setBusy(`${copy.reading} · ${doneCount} / ${latestPages.length} ${copy.pagesDone}`);
+        if (!still) {
+          if (failures.length) {
             setCanRetryRead(true);
-            setError(data.failures.map((item: { filename: string; pageNumber: number; error: string }) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
+            setError(failures.map((item) => `${item.filename}, ${copy.page} ${item.pageNumber}: ${item.error}`).join(" "));
           }
-          if (!data.waitingForPages) {
-            const latest = await fetch(`/api/checks/${checkId}`);
-            const body = await latest.json().catch(() => ({}));
-            if (body.check?.result_json) {
-              setStep(3);
-              setStepChosen(true);
-            }
+          if (body.check?.result_json) {
+            setStep(3);
+            setStepChosen(true);
           }
           break;
         }
-        if (data.waiting) await new Promise((resolve) => setTimeout(resolve, 1500));
+        await new Promise((resolve) => setTimeout(resolve, 800));
       }
+      await prepareLoop;
       setBusy("");
     } catch (error) {
       setBusy("");
@@ -730,7 +740,10 @@ function readFooter(pages: PageInfo[], copy: ReturnType<typeof t>): string {
   const seconds = timed.map((page) => Number(page.read_seconds)).filter((value) => Number.isFinite(value));
   const slowest = seconds.length ? Math.max(...seconds) : 0;
   const total = seconds.reduce((sum, value) => sum + value, 0);
-  return `${copy.readPages} ${timed.length} · ${copy.readSlowest} ${slowest.toFixed(1)}s · ${copy.readTotal} ${total.toFixed(1)}s`;
+  const starts = timed.map((page) => Number(page.read_started_ms)).filter((value) => Number.isFinite(value) && value > 0);
+  const ends = timed.map((page) => Number(page.read_started_ms) + Number(page.read_seconds) * 1000).filter((value) => Number.isFinite(value));
+  const wall = starts.length && ends.length ? Math.max(0, (Math.max(...ends) - Math.min(...starts)) / 1000) : 0;
+  return `${copy.readPages} ${timed.length} · ${copy.readSlowest} ${slowest.toFixed(1)}s · ${copy.readTotal} ${total.toFixed(1)}s · ${copy.readWall} ${wall.toFixed(1)}s`;
 }
 
 function UploadSlot(props: {
