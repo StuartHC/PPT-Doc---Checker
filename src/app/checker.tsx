@@ -40,7 +40,7 @@ type PageInfo = {
   read_fallback: string | null;
   read_prompt_tokens: number | null;
   read_completion_tokens: number | null;
-  extraction_json: { pets?: unknown } | null;
+  extraction_json: { pets?: { microchip?: string | null; rabies?: unknown[] }[]; awbNumber?: string | null; certificateNumber?: string | null } | null;
 };
 
 type Detail = {
@@ -258,9 +258,10 @@ export function Checker({ checkId }: { checkId?: string }) {
 
   async function rereadAll() {
     if (!checkId) return;
-    setBusy(copy.reading);
+    setBusy(copy.readingPages);
     setError("");
     setCanRetryRead(false);
+    setDetail((current) => current ? { ...current, check: { ...current.check, result_json: null, outcome: null } } : current);
     await fetch(`/api/checks/${checkId}/read`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -412,7 +413,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           {step === 3 && !result && (
             <section className="card">
               <h2>{copy.step3}</h2>
-              <p className="muted">{copy.resultPending}</p>
+              <p className="muted">{busy ? copy.readingPages : detail.pages.length > 0 && detail.pages.every((page) => page.read_status === "read" || page.read_status === "error") ? copy.readyToCheck : copy.resultPending}</p>
               <button className="primary" type="button" onClick={() => { setStep(hasExport ? 2 : 1); setStepChosen(true); }}>
                 {hasExport ? copy.step2 : copy.step1}
               </button>
@@ -620,6 +621,13 @@ function correctionPath(finding: Finding): string | null {
   if (finding.field === "destination airport" || finding.field === "destination") return "destinationAirport";
   if (finding.field === "certificate number") return "certificateNumber";
   return null;
+}
+
+function pageHasFields(page: PageInfo): boolean {
+  const read = page.extraction_json;
+  if (!read) return false;
+  const pet = read.pets?.[0];
+  return Boolean(pet?.microchip || pet?.rabies?.length || read.awbNumber || read.certificateNumber);
 }
 
 function emptyRead(doc: DocumentInfo): boolean {
@@ -944,7 +952,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
             setFieldPath(nextReadings[0]?.path ?? fieldPath);
             setValue(nextReadings[0]?.value ?? "");
           }}>
-            {pages.map((item) => <option key={item.id} value={item.id}>{copy.page} {item.page_number}</option>)}
+            {pages.map((item) => <option key={item.id} value={item.id}>{copy.page} {item.page_number} · {item.read_status === "read" && !pageHasFields(item) ? copy.statusEmpty : item.read_status === "read" ? copy.statusRead : copy.statusPending}</option>)}
           </select>
         </div>
         {pageId && <img className="page-img" src={`/api/checks/${detail.check.id}/pages/${pageId}`} alt="" />}

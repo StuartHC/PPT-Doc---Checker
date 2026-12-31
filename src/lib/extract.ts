@@ -1,4 +1,4 @@
-import { confident, normalizeChip, parseDate, yearFromExecution } from "./normalize";
+import { confident, levenshtein, normalizeChip, parseDate, yearFromExecution } from "./normalize";
 import { acceptChip, acceptDate } from "./validate";
 import type {
   Confidence,
@@ -110,15 +110,31 @@ function mergePets(pages: PageRead[], documentId: string, role: DocRole, filenam
       mappedPets.push(mapped);
     }
   }
-  return mergeAnimalPages(mappedPets);
+  return mergeAnimalPages(mappedPets, role === "other");
 }
 
-export function mergeAnimalPages(pets: PetFields[]): PetFields[] {
+function chipsCompatible(a: string, b: string): boolean {
+  if (a === b) return true;
+  if (a.length !== 15 || b.length !== 15) {
+    const shorter = a.length < b.length ? a : b;
+    const longer = a.length < b.length ? b : a;
+    return longer.startsWith(shorter) || longer.endsWith(shorter) || levenshtein(a, b) <= 1;
+  }
+  return levenshtein(a, b) <= 1;
+}
+
+export function mergeAnimalPages(pets: PetFields[], history = false): PetFields[] {
   if (pets.length <= 1) return pets;
-  const chips = distinctChips(pets);
-  if (chips.length > 1) return pets;
-  const merged = clonePetFields(pets[0]);
-  for (const extra of pets.slice(1)) absorbPet(merged, extra);
+  const chips = pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
+  const unique = [...new Set(chips)];
+  const hardConflict = unique.some((chip, index) => unique.slice(index + 1).some((other) => chip.length === 15 && other.length === 15 && chip !== other && levenshtein(chip, other) > 1));
+  if (hardConflict) return pets;
+  if (!history && unique.length > 1) return pets;
+  const merged = clonePetFields(pets.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? pets[0]);
+  for (const extra of pets) {
+    if (extra === merged) continue;
+    absorbPet(merged, extra);
+  }
   return [merged];
 }
 
@@ -208,7 +224,13 @@ function mapVaccine(row: PageVaccine, page: PageRead, documentId: string, role: 
     validUntil: stamp(row.validUntil, "validUntil", true),
     vaccineName: stamp(row.vaccineName, "vaccineName"),
     manufacturer: stamp(row.manufacturer, "manufacturer"),
-    batch: stamp(row.batch, "batch"),
+    batch: (() => {
+      const stamped = stamp(row.batch, "batch");
+      const reads = row.readings?.batch ?? [];
+      stamped.agreed = reads.length >= 2 && reads.every((value) => value.replace(/\s+/g, "").toUpperCase() === reads[0].replace(/\s+/g, "").toUpperCase());
+      stamped.reads = reads;
+      return stamped;
+    })(),
   };
 }
 
@@ -236,7 +258,24 @@ function absorbPet(target: PetFields, extra: PetFields) {
   }
   target.rabies.push(...extra.rabies);
   target.otherVaccines.push(...extra.otherVaccines);
-  target.parasites.push(...extra.parasites);
+  target.parasites = mergeParasites([...target.parasites, ...extra.parasites]);
+}
+
+function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
+  const out: ParasiteRow[] = [];
+  for (const row of rows) {
+    const date = parseDate(row.date.value) ?? row.date.value ?? "";
+    const existing = out.find((item) => item.kind === row.kind && (parseDate(item.date.value) ?? item.date.value ?? "") === date);
+    if (!existing) {
+      out.push(row);
+      continue;
+    }
+    if (!existing.product.value && row.product.value) existing.product = row.product;
+    else if (row.product.value && existing.product.value && row.product.value !== existing.product.value) {
+      existing.product = { ...existing.product, reads: [...new Set([...(existing.product.reads ?? [existing.product.value]), row.product.value])] };
+    }
+  }
+  return out;
 }
 
 function better(a: Seen, b: Seen): Seen {
