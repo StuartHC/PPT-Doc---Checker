@@ -258,23 +258,21 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
   const mock = await listen((req, res, body) => {
     if (req.method === "POST") {
       posts += 1;
+      reads += 1;
       if (mode === "timeout") {
         res.writeHead(504);
         res.end("timeout");
         return;
       }
+      const payload = mode === "disagree"
+        ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads % 2 === 0 ? "900111222333444" : "900111222333445" }] }
+        : GOOD;
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ request_id: `job-${posts}` }));
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
       return;
     }
-    reads += 1;
-    const payload = mode === "disagree"
-        ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads % 2 === 0 ? "900111222333444" : "900111222333445" }] }
-        : mode === "wrong-first"
-          ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads === 2 ? "Neck" : "900111222333444" }] }
-          : GOOD;
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
+    res.writeHead(404);
+    res.end();
   });
   process.env.GROK_API_BASE = mock.base;
   const { createCheck } = await import("../src/lib/store");

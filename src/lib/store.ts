@@ -2,10 +2,10 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { CHECK_READER_CALL_LIMIT, DEFERRED_START_BUDGET_MS, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
+import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
 import { countUploadPages, renderUploadPage, splitSpread } from "./pages";
-import { fallbackAfterTimeout, pollDeferredRead, readerModel, startDeferredRead, usableRead } from "./reader";
+import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usableRead } from "./reader";
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
@@ -439,8 +439,9 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   if (!check) throw new Error("Check not found.");
   await sql(
     `update pages set read_status = 'pending', read_started_at = null
-     where check_id = $1 and read_status in ('reading', 'orienting', 'second', 'third') and deferred_id is null`,
-    [checkId],
+     where check_id = $1 and read_status in ('reading', 'orienting', 'second', 'third') and deferred_id is null
+       and (read_started_ms is null or read_started_ms < $2)`,
+    [checkId, Date.now() - 28_000],
   );
   await dropDuplicatePages(checkId);
   await finishIfCapped(checkId);
@@ -452,15 +453,17 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
 
   const afterPoll = await loadReadPages(checkId);
   const starters = afterPoll.filter((page) => page.read_status === "pending" && (!onlyPageId || page.id === onlyPageId) && !(page.read_error_type === "timeout" && (page.read_started_ms ?? 0) > Date.now()));
-  for (const starter of starters) {
-    if (Date.now() - routeStarted > READ_REQUEST_BUDGET_MS - DEFERRED_START_BUDGET_MS) break;
-    const current = await loadReadPages(checkId);
-    const active = current.filter((page) => ["reading", "second", "third"].includes(page.read_status) && page.deferred_id).length;
-    if (active >= READ_PARALLEL) break;
-    const fresh = current.find((page) => page.id === starter.id);
-    if (!fresh || fresh.read_status !== "pending" || fresh.deferred_id) continue;
-    await startOne(fresh);
-  }
+  const batch = starters.slice(0, READ_PARALLEL);
+  await Promise.all(batch.map(async (starter) => {
+    const claimed = await sql<{ id: string }>(
+      `update pages set read_status = 'reading', read_started_at = now(), read_started_ms = $2
+       where id = $1 and read_status = 'pending' returning id`,
+      [starter.id, Date.now()],
+    );
+    if (!claimed.length) return;
+    const fresh = (await loadReadPages(checkId)).find((page) => page.id === starter.id);
+    if (fresh) await startOne(fresh);
+  }));
   logEvent("read_advance", {
     durationMs: Date.now() - routeStarted,
     inFlight: inFlight.length,
@@ -558,61 +561,58 @@ async function startOne(page: ReadPage) {
 }
 
 async function startFullRead(page: ReadPage, phase: "first" | "second" | "third") {
-  let upright = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
-  if (phase === "second" && page.first_json?.regions?.length) {
-    const keys = page.first_json.regions.filter((region) => /microchip|batch|date|breed|valid/i.test(region.field));
-    if (keys.length) {
-      const x = Math.max(0, Math.min(...keys.map((region) => region.x)) - 0.04);
-      const y = Math.max(0, Math.min(...keys.map((region) => region.y)) - 0.04);
-      const right = Math.min(1, Math.max(...keys.map((region) => region.x + region.w)) + 0.04);
-      const bottom = Math.min(1, Math.max(...keys.map((region) => region.y + region.h)) + 0.04);
-      const { cropEnlarge } = await import("./pages");
-      upright = await cropEnlarge(upright, { x, y, w: right - x, h: bottom - y });
-    }
-  }
+  const upright = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
   const calls = page.spread ? 2 : 1;
   if (!(await canCall(page, calls))) {
     await finishUncertain(page);
     return;
   }
-  const effort = page.read_effort || (needsDoubleRead(page.role) ? "medium" : "low");
-  const status = phase === "first" ? "reading" : phase;
   const rotation = phase === "third" && (page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270) ? page.read_rotation : 0;
+  const started = Date.now();
   if (page.spread) {
     const halves = await splitSpread(upright);
-    const spreadStarted = Date.now();
-    const left = await startDeferredRead({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
-    const right = await startDeferredRead({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
+    const [left, right] = await Promise.all([
+      readPageSync({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, rotation }),
+      readPageSync({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, rotation }),
+    ]);
     await bumpCalls(page, 2);
-    await noteAttempt(page, "paid call", Date.now() - spreadStarted, "paid", "reader");
-    await noteAttempt(page, "paid call", Date.now() - spreadStarted, "paid", "reader");
-    await sql(
-      `update pages set read_status = $2, read_phase = $3, deferred_id = $4, deferred_id_b = $5, split_top_json = null,
-              read_started_at = now(), read_started_ms = $6, read_model = $7, read_effort = $8, read_attempt = read_attempt + 1, error = null
-       where id = $1`,
-      [page.id, status, phase, left.requestId, right.requestId, Date.now(), readerModel(), effort],
-    );
+    await noteAttempt(page, "paid call", Date.now() - started, "paid", "reader");
+    await noteAttempt(page, "paid call", Date.now() - started, "paid", "reader");
+    const joined = sanitizePage(joinHalves(sanitizePage(left.page), sanitizePage(right.page)));
+    await saveRead(page, joined, started, left.promptTokens, left.completionTokens);
     return;
   }
-  const startStarted = Date.now();
-  const job = await startDeferredRead({
+  const result = await readPageSync({
     jpeg: upright,
     pageNumber: page.page_number,
     pageId: page.id,
     documentId: page.document_id,
     roleHint: page.role,
     filename: page.filename,
-    effort,
     rotation,
   });
   await bumpCalls(page, 1);
-  await noteAttempt(page, "paid call", Date.now() - startStarted, "paid", "reader");
+  await noteAttempt(page, "paid call", Date.now() - started, "paid", "reader");
+  let pageRead = sanitizePage(result.page);
+  if (pageRead.spread && !page.spread) {
+    await sql(`update pages set spread = true where id = $1`, [page.id]);
+    page.spread = true;
+    await startFullRead(page, phase);
+    return;
+  }
+  const siblingText = page.role === "permit" || page.role === "awb"
+    ? (await sql<{ text_layer: string | null }>(
+        `select text_layer from pages where document_id = $1 order by page_number`,
+        [page.document_id],
+      )).map((row) => row.text_layer ?? "").join("\n")
+    : page.text_layer;
+  const textRead = siblingText ? pageFromText(siblingText, page.page_number, page.id, page.document_id, page.role) : null;
+  pageRead = sanitizePage(applyAwbYear(textRead ? fillMissing(textRead, pageRead) : pageRead, page.role));
   await sql(
-    `update pages set read_status = $2, read_phase = $3, deferred_id = $4, deferred_id_b = null, read_started_at = now(), read_started_ms = $5,
-            read_model = $6, read_http_status = $7, read_attempt = read_attempt + 1, read_effort = $8, error = null
-     where id = $1`,
-    [page.id, status, phase, job.requestId, Date.now(), readerModel(), job.httpStatus, effort],
+    `update pages set read_model = $2, read_effort = 'low', read_http_status = $3, read_attempt = read_attempt + 1, read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
+    [page.id, readerModel(), result.httpStatus, result.promptTokens, result.completionTokens],
   );
+  await saveRead(page, pageRead, started, result.promptTokens, result.completionTokens);
 }
 
 async function handleReadFailure(page: ReadPage, error: unknown, started: number) {
@@ -651,6 +651,7 @@ async function handleReadFailure(page: ReadPage, error: unknown, started: number
 
 async function pollOne(page: ReadPage) {
   if (!page.deferred_id) return;
+  if (page.read_http_status === 504 && (page.read_duration_ms ?? 0) > Date.now()) return;
   const jobStarted = page.read_started_ms ?? Date.now();
   const pollStarted = Date.now();
   try {
@@ -661,9 +662,14 @@ async function pollOne(page: ReadPage) {
       documentId: page.document_id,
     });
     if (!polled.ready) {
-      const reason = polled.httpStatus === 0 ? "poll timeout" : polled.httpStatus === 504 ? "504 reader" : "poll pending";
+      const pending504 = polled.httpStatus === 504;
+      const reason = polled.httpStatus === 0 ? "poll timeout" : pending504 ? "504 reader" : "poll pending";
       await noteAttempt(page, reason, Date.now() - pollStarted, "poll", "reader");
-      await sql(`update pages set read_http_status = $2 where id = $1`, [page.id, polled.httpStatus || page.read_http_status]);
+      const backoff = pending504 ? Math.min(8000, 2000 * 2 ** Math.min(3, page.read_attempt ?? 0)) : 0;
+      await sql(
+        `update pages set read_http_status = $2, read_duration_ms = $3 where id = $1`,
+        [page.id, polled.httpStatus || page.read_http_status, backoff ? Date.now() + backoff : page.read_duration_ms],
+      );
       if (stuckFor > stuckLimit()) await restartOrFail(page);
       return;
     }

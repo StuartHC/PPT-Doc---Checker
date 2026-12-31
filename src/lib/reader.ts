@@ -1,4 +1,4 @@
-import { DEFERRED_POLL_BUDGET_MS, DEFERRED_START_BUDGET_MS } from "./limits";
+import { DEFERRED_POLL_BUDGET_MS, DEFERRED_START_BUDGET_MS, SYNC_READ_BUDGET_MS } from "./limits";
 import { logEvent, safeError } from "./log";
 import { rotateJpeg, shrinkForModel } from "./pages";
 import type { Confidence, PageRead } from "./types";
@@ -388,6 +388,88 @@ export async function startDeferredRead(args: {
     pageNumber: args.pageNumber,
   });
   return { requestId: payload.request_id, httpStatus: response.status, effort: args.effort || readerEffort() };
+}
+
+function keyFieldPrompt(roleHint: string, filename: string, pageNumber: number): string {
+  const common = "Copy characters exactly. Do not guess a missing digit. If a value is unclear, keep what you can see and set confidence to low. Return JSON only, using the required schema. Leave a field null when it is not on this page.";
+  if (roleHint === "awb") {
+    return `${common} This is an air waybill. Return only the AWB number, flight number, flight date, execution date, departure airport, destination airport, destination country, and consignee. Page ${pageNumber} of ${filename}.`;
+  }
+  if (roleHint === "permit") {
+    return `${common} This is an import permit. Return only the permit number, valid-from and valid-until dates, port, pet name, microchip, breed, and arrival date. Page ${pageNumber} of ${filename}.`;
+  }
+  if (roleHint === "anexo_c") {
+    return `${common} This is an Anexo C note. Return only the certificate number it quotes. Page ${pageNumber} of ${filename}.`;
+  }
+  return `${common} This page is filed as ${roleHint}. Return only the pet name, microchip, species, breed, sex, date of birth, owner, certificate number if present, and every rabies row with date, valid until, vaccine name, manufacturer and batch. Include other vaccine and parasite rows only when they are printed on this page. Page ${pageNumber} of ${filename}.`;
+}
+
+export async function readPageSync(args: {
+  jpeg: Buffer;
+  pageNumber: number;
+  pageId: string;
+  documentId: string;
+  roleHint: string;
+  filename: string;
+  rotation?: 0 | 90 | 180 | 270;
+}): Promise<{ page: PageRead; httpStatus: number; promptTokens: number | null; completionTokens: number | null }> {
+  if (!readerConfigured() && !process.env.GROK_API_BASE) {
+    throw Object.assign(new Error("The document reader is not configured. A Grok API key is required."), { errorType: "not_configured" });
+  }
+  const rotation = args.rotation ?? 0;
+  const jpeg = rotation ? await rotateJpeg(args.jpeg, rotation) : args.jpeg;
+  const image = await shrinkForModel(jpeg, args.roleHint);
+  const body = {
+    model: readerModel(),
+    reasoning_effort: "low",
+    messages: [
+      { role: "system", content: "You read key fields from one pet-travel document image. Do not write a full transcript." },
+      {
+        role: "user",
+        content: [
+          { type: "image_url", image_url: { url: `data:image/jpeg;base64,${image.toString("base64")}`, detail: "high" } },
+          { type: "text", text: keyFieldPrompt(args.roleHint, args.filename, args.pageNumber) },
+        ],
+      },
+    ],
+    response_format: {
+      type: "json_schema",
+      json_schema: { name: "page_read", schema: SCHEMA, strict: true },
+    },
+  };
+  const started = Date.now();
+  let response: Response;
+  try {
+    response = await fetch(`${apiBase()}/chat/completions`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey() || "stand-in"}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(SYNC_READ_BUDGET_MS),
+    });
+  } catch (error) {
+    logEvent("sync_read", { status: "timeout_or_network", durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: safeError(error) });
+    throw Object.assign(new Error("The document reader did not finish this page in time."), { errorType: "timeout", httpStatus: 0 });
+  }
+  if (!response.ok) {
+    await response.text();
+    logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber, modelError: `reader status ${response.status}` });
+    throw Object.assign(new Error(`Document reader failed (${response.status}).`), { errorType: "http_error", httpStatus: response.status });
+  }
+  const payload = await response.json() as {
+    choices?: { message?: { content?: string | null } }[];
+    usage?: { prompt_tokens?: number; completion_tokens?: number };
+  };
+  const parsed = parseJson(payload.choices?.[0]?.message?.content ?? "");
+  logEvent("sync_read", { status: response.status, durationMs: Date.now() - started, pageNumber: args.pageNumber });
+  return {
+    page: normalizePage(parsed, args),
+    httpStatus: response.status,
+    promptTokens: payload.usage?.prompt_tokens ?? null,
+    completionTokens: payload.usage?.completion_tokens ?? null,
+  };
 }
 
 export async function pollDeferredRead(

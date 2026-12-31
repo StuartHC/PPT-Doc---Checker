@@ -168,6 +168,7 @@ export function Checker({ checkId }: { checkId?: string }) {
         failures.push(`${file.name} ${reason}`);
       }
       await refreshDetail(checkId);
+      if (readerReady) void readAll(false);
     }
     setBusy("");
     if (failures.length) setError(failures.join(" "));

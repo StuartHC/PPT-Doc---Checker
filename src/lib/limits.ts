@@ -5,10 +5,11 @@ export const MAX_FILE_BYTES = 40 * 1024 * 1024;
 
 /** Hosted requests that run too long are cut off around 30 seconds. Finish earlier and resume. */
 export const HOST_REQUEST_BUDGET_MS = 30_000;
-export const READ_REQUEST_BUDGET_MS = 12_000;
+export const READ_REQUEST_BUDGET_MS = 26_000;
 export const DEFERRED_START_BUDGET_MS = 8_000;
 export const DEFERRED_POLL_BUDGET_MS = 4_000;
-export const READ_PARALLEL = 2;
+export const SYNC_READ_BUDGET_MS = 24_000;
+export const READ_PARALLEL = 20;
 export const DEFERRED_STUCK_MS = 240_000;
 
 /** Hard caps. A page may use more than 4 calls only when it is a two-page spread read as halves. */

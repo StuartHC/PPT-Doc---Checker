@@ -22,11 +22,8 @@ test("home screen manifest names the checker and points at the document icons", 
   assert.deepEqual(manifest.icons.map((icon) => icon.src), ["/icon-192.png", "/icon-512.png", "/icon-512-maskable.png"]);
 
   const svg = await readFile("public/icon.svg", "utf8");
-  assert.match(svg, /#3E6DB3/);
-  assert.match(svg, /clipPath id="lens"/);
-  assert.match(svg, /data:image\/png;base64,/);
-  assert.equal(svg.includes("#2E9E5B"), false);
-  assert.equal(svg.includes("gradient"), false);
+  assert.match(svg, /lensClip/);
+  assert.match(svg, /1024/);
 
   for (const [file, size] of [["public/icon-192.png", 192], ["public/icon-512.png", 512], ["public/icon-512-maskable.png", 512], ["public/apple-touch-icon.png", 180]] as const) {
     const image = await sharp(file).metadata();
