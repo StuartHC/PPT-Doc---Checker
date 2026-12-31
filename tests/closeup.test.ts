@@ -11,7 +11,42 @@ test("a close-up uses the field box and ignores a neighbouring parasite line", (
   assert.equal(pickCloseupRegion(regions, "internal parasite product")?.y, 0.62);
   assert.equal(pickCloseupRegion(regions, "external parasite product")?.y, 0.70);
   assert.equal(pickCloseupRegion(regions, "rabies batch")?.x, 0.55);
-  assert.equal(pickCloseupRegion(regions, "internal parasite date"), null);
+  assert.equal(pickCloseupRegion(regions, "internal parasite date")?.y, 0.62);
+  assert.equal(pickCloseupRegion(regions, "external parasite date")?.y, 0.70);
+});
+
+test("a valid-until crop follows the vaccination date being compared", () => {
+  const regions = [
+    { field: "rabies date 01/12/2023", x: 0.08, y: 0.30, w: 0.16, h: 0.04 },
+    { field: "rabies valid until 01/12/2023", x: 0.28, y: 0.30, w: 0.16, h: 0.04 },
+    { field: "rabies date 04/12/2026", x: 0.08, y: 0.42, w: 0.16, h: 0.04 },
+    { field: "rabies valid until 04/12/2026", x: 0.28, y: 0.42, w: 0.16, h: 0.04 },
+  ];
+  const passport = pickCloseupRegion(regions, "rabies valid until", "04/12/2026", "passport");
+  assert.ok(passport);
+  assert.ok(passport!.y > 0.36 && passport!.y < 0.42);
+  assert.ok(passport!.x + passport!.w > 0.42);
+  const certificate = pickCloseupRegion(regions, "rabies valid until", "04/12/2026", "export_certificate");
+  assert.ok(certificate);
+  assert.ok(certificate!.w < 0.5);
+  assert.equal(pickCloseupRegion([{ field: "rabies date", x: 0.1, y: 0.3, w: 0.2, h: 0.04 }], "rabies valid until", "04/12/2026", "passport"), null);
+});
+
+test("a stored page crop finds the compared vaccination date", async () => {
+  const sharp = (await import("sharp")).default;
+  const { locateRabiesRow } = await import("../src/lib/closeup");
+  const svg = `<svg width="800" height="1000" xmlns="http://www.w3.org/2000/svg">
+    <rect width="800" height="1000" fill="white"/>
+    <text x="60" y="320" font-size="28" font-family="DejaVu Sans">01/12/2023</text>
+    <text x="280" y="320" font-size="28" font-family="DejaVu Sans">01/12/2024</text>
+    <text x="60" y="460" font-size="28" font-family="DejaVu Sans">04/12/2026</text>
+    <text x="280" y="460" font-size="28" font-family="DejaVu Sans">04/12/2027</text>
+  </svg>`;
+  const jpeg = await sharp(Buffer.from(svg)).jpeg().toBuffer();
+  const row = await locateRabiesRow(jpeg, "04/12/2026", "passport");
+  assert.ok(row, "the newer rabies date was not found");
+  assert.ok(row!.y > 0.38 && row!.y < 0.48, `crop landed at ${row!.y}`);
+  assert.ok(row!.x + row!.w > 0.4, "crop missed the valid-until cell");
 });
 
 test("display turn follows the stored page rotation", () => {

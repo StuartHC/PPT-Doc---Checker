@@ -976,9 +976,18 @@ function compareParasites(
         severity: "check",
         field: `${kind} parasite treatment`,
         petLabel: label,
-        certificateValue: `${exportRow.product.value ?? "—"} ${exportRow.date.value}`,
-        earlierValue: `${cvsRow.product.value ?? "—"} ${cvsRow.date.value}`,
+        certificateValue: exportRow.date.value,
+        earlierValue: cvsRow.date.value,
         earlierSource: "CVS",
+        paperValues: [
+          { paper: "Export certificate", value: `${exportRow.product.value ?? "—"} ${exportRow.date.value}` },
+          { paper: "CVS", value: `${cvsRow.product.value ?? "—"} ${cvsRow.date.value}` },
+        ],
+        confirmValues: [...new Set([exportRow.date.value, cvsRow.date.value].filter((value): value is string => Boolean(value)))],
+        pictures: [
+          exportRow.date.pageId || exportRow.product.pageId ? { pageId: (exportRow.date.pageId ?? exportRow.product.pageId)!, label: "export certificate", field: `${kind} parasite date` } : null,
+          cvsRow.date.pageId || cvsRow.product.pageId ? { pageId: (cvsRow.date.pageId ?? cvsRow.product.pageId)!, label: "CVS", field: `${kind} parasite date` } : null,
+        ].filter((picture): picture is { pageId: string; label: string; field: string } => Boolean(picture)),
         messageEn: `${label}: Check this by eye. ${cvsRow.date.implausible ? "Likely misread year. " : ""}${close ? "Product names are close. " : ""}Certificate: ${exportRow.product.value ?? "—"} ${exportRow.date.value}. CVS: ${cvsRow.product.value ?? "—"} ${cvsRow.date.value}.`,
         messageEs: `${label}: Revíselo a ojo. ${cvsRow.date.implausible ? "Probable año mal leído. " : ""}${close ? "Los nombres del producto se parecen. " : ""}`,
         pageId: exportRow.date.pageId ?? exportRow.product.pageId,
@@ -2165,7 +2174,9 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
       ...current,
       severity,
       earlierSource: [...papers.keys()].filter((paper) => paper !== "export certificate").join(", "),
-      earlierValue: distinct.filter((value) => value !== certificate).join("; ") || distinct[0] || null,
+      earlierValue: distinct.filter((value) => value !== certificate)[0] ?? distinct[0] ?? null,
+      paperValues: [...papers.entries()].map(([paper, value]) => ({ paper: paperLabel(paper), value })),
+      confirmValues: [certificate, ...distinct.filter((value) => value !== certificate)].filter(Boolean),
       pictures: uniquePictures,
       messageEn: sentence(severity === "check"
         ? `${item.petLabel}: Check this by eye. The ${item.field} is not the same on every paper. ${listed}.`
@@ -2180,8 +2191,9 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
 
 function pictureList(item: Finding): { pageId: string; label: string; field: string; date?: string }[] {
   const pictures: { pageId: string; label: string; field: string; date?: string }[] = [];
-  if (item.pageId) pictures.push({ pageId: item.pageId, label: item.leftLabel || "export certificate", field: item.field, date: item.certificateValue ?? undefined });
-  if (item.earlierPageId) pictures.push({ pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field, date: item.earlierValue ?? undefined });
+  const cropDate = item.field.includes("valid") ? item.rowDate : undefined;
+  if (item.pageId) pictures.push({ pageId: item.pageId, label: item.leftLabel || "export certificate", field: item.field, date: cropDate ?? item.certificateValue ?? undefined });
+  if (item.earlierPageId) pictures.push({ pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field, date: cropDate ?? item.earlierValue ?? undefined });
   return pictures;
 }
 
@@ -2260,6 +2272,13 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
       earlierValue: distinct.filter((value) => value !== certificate)[0] ?? null,
       earlierSource: papers.filter((paper) => paper.name !== "export certificate").map((paper) => paper.name).join(", "),
       paperValues: papers.map((paper) => ({ paper: paperLabel(paper.name), value: paper.value })),
+      confirmValues: [certificate, ...distinct.filter((value) => value !== certificate)],
+      rowDate: item.field === "rabies valid until" ? currentRabies(docs.find((doc) => doc.role === "export_certificate")?.pets ?? []).row?.dateGiven.value ?? undefined : item.rowDate,
+      pictures: item.field === "rabies valid until" ? (item.pictures ?? pictureList(item)).map((picture) => {
+        const role = picture.label.toLowerCase().includes("passport") ? "passport" : picture.label.toLowerCase().includes("cvs") ? "cvs" : picture.label.toLowerCase().includes("permit") ? "permit" : "export_certificate";
+        const row = currentRabies(docs.find((doc) => doc.role === role)?.pets ?? []).row;
+        return { ...picture, date: row?.dateGiven.value ?? picture.date };
+      }) : item.pictures,
       messageEn: sentence(`${lead} ${misread ? "Likely misread year. " : ""}${detail} ${listed}.`),
     };
   });

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { compareShipment, currentRabies } from "../src/lib/compare";
+import { compareShipment, currentRabies, markReadings } from "../src/lib/compare";
 import { extractionFromPages, mergeAnimalPages } from "../src/lib/extract";
 import { ownerNames } from "../src/lib/normalize";
 import type { PageRead } from "../src/lib/types";
@@ -525,6 +525,19 @@ test("handwritten or medium readings never become problems", () => {
   }
 });
 
+test("misread-year dates are marked low on every date of that paper", () => {
+  const documents = cleanSet();
+  const cvs = documents.find((item) => item.role === "cvs")!;
+  cvs.pets[0].rabies[0].dateGiven = S("01/12/2016", "cvs", "high");
+  cvs.pets[0].rabies[0].validUntil = S("01/12/2017", "cvs", "high");
+  cvs.pets[0].parasites[0].date = S("10/12/2016", "cvs", "high");
+  cvs.pets[0].otherVaccines[0].dateGiven = S("01/12/2016", "cvs", "high");
+  const marked = markReadings(documents).find((item) => item.role === "cvs")!;
+  assert.equal(marked.pets[0].rabies[0].dateGiven.confidence, "low");
+  assert.equal(marked.pets[0].otherVaccines[0].dateGiven.confidence, "low");
+  assert.equal(marked.pets[0].parasites[0].date.confidence, "low");
+});
+
 test("a date ten years early on the CVS is a likely misread, not a problem", () => {
   const documents = cleanSet();
   const cvs = documents.find((item) => item.role === "cvs")!;
@@ -622,7 +635,9 @@ test("a low CVS parasite date is check by eye with the product and date", () => 
   assert.equal(item?.severity, "check");
   assert.match(item?.messageEn ?? "", /Likely misread year/);
   assert.match(item?.earlierValue ?? "", /10\/12\/2016/);
-  assert.ok(item?.earlierPageId || item?.pageId || item?.pictures?.length || item?.earlierValue);
+  assert.match(item?.paperValues?.map((paper) => paper.value).join(" ") ?? "", /10\/12\/2016/);
+  assert.equal(item?.confirmValues?.includes("10/12/2016"), true);
+  assert.equal((item?.confirmValues ?? []).some((value) => value.includes(";")), false);
 });
 
 void (null as unknown as PageRead);

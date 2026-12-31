@@ -185,6 +185,8 @@ export interface Finding {
   rightLabel?: string;
   pictures?: { pageId: string; label: string; field: string; date?: string }[];
   paperValues?: { paper: string; value: string }[];
+  rowDate?: string;
+  confirmValues?: string[];
   region?: FieldRegion;
   earlierRegion?: FieldRegion;
 }

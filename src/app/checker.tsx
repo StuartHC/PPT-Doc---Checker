@@ -734,7 +734,7 @@ function ResultView(props: {
 function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: string; copy: ReturnType<typeof t>; lang: Lang }) {
   const [typed, setTyped] = useState("");
   const [big, setBig] = useState<string | null>(null);
-  const choices = [...new Set([item.certificateValue, ...(item.paperValues ?? []).map((paper) => paper.value), ...(item.earlierValue ?? "").split(";").map((part) => part.trim())].filter((value): value is string => Boolean(value)))];
+  const choices = [...new Set((item.confirmValues?.length ? item.confirmValues : [item.certificateValue, ...(item.paperValues ?? []).flatMap((paper) => paper.value.split(";")), ...(item.earlierValue ?? "").split(";")]).map((value) => value?.trim()).filter((value): value is string => Boolean(value)))];
   async function confirm(value: string, side: "left" | "right") {
     const paper = side === "left" ? (item.leftLabel || "export certificate") : (item.rightLabel || item.earlierSource || "earlier papers");
     const documentId = side === "left" ? item.documentId : item.earlierDocumentId;
@@ -755,9 +755,9 @@ function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: strin
   return (
     <div className="closeups">
       {(item.pictures?.length ? item.pictures : [
-        item.pageId ? { pageId: item.pageId, label: item.leftLabel || "export certificate", field: item.field } : null,
-        item.earlierPageId ? { pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field } : null,
-      ].filter((picture): picture is { pageId: string; label: string; field: string; date?: string } => Boolean(picture))).map((picture) => (
+        item.pageId ? { pageId: item.pageId, label: item.leftLabel || "export certificate", field: item.field, date: item.rowDate } : null,
+        item.earlierPageId ? { pageId: item.earlierPageId, label: item.rightLabel || item.earlierSource || "earlier papers", field: item.field, date: item.rowDate } : null,
+      ].filter((picture) => picture != null)).map((picture) => (
         <button key={`${picture.pageId}-${picture.label}`} type="button" className="quiet" onClick={() => setBig(`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}${picture.date ? `&date=${encodeURIComponent(picture.date)}` : ""}`)}>
           <img className="page-img" src={`/api/checks/${checkId}/pages/${picture.pageId}/closeup?field=${encodeURIComponent(picture.field)}${picture.date ? `&date=${encodeURIComponent(picture.date)}` : ""}`} alt="" />
           <span>{sourceLabel(picture.label, lang)}</span>
