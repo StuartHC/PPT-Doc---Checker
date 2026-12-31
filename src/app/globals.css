@@ -256,21 +256,26 @@ details.review-box summary {
   gap: 10px;
   margin-top: 10px;
 }
-@media (min-width: 800px) {
-  .page-pick { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
-.page-pick button {
+.pick-card {
   border: 3px solid var(--line);
   background: #fff;
   border-radius: 14px;
   padding: 6px;
+}
+.pick-card.picked { border-color: var(--blue); background: var(--blue-soft); }
+.pick-card button {
+  width: 100%;
+  border: 0;
+  background: transparent;
   min-height: 44px;
   cursor: pointer;
   color: var(--text);
   font-weight: 800;
 }
-.page-pick button.picked { border-color: var(--blue); background: var(--blue-soft); }
-.page-pick img { width: 100%; height: 180px; object-fit: contain; display: block; border-radius: 8px; background: #f3f7fb; }
+.pick-zoom { padding: 0; }
+.page-pick img { width: 100%; height: auto; min-height: 220px; max-height: 420px; object-fit: contain; display: block; border-radius: 8px; background: #f3f7fb; }
+.read-footer { margin-top: 12px; color: var(--muted); font-size: 0.85rem; }
+.zoom img.page-img.zoom-fit { width: 100%; max-width: 100%; min-width: 0; height: auto; }
 
 .closeups {
   display: flex;

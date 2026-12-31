@@ -98,6 +98,13 @@ const en = {
   passportPick: "Read the selected passport pages",
   passportPickNeed: "Pick at least one passport page.",
   statusPick: "Pick pages",
+  stillReading: "Still reading {n} pages",
+  stillReadingOne: "Still reading 1 page",
+  pageSelect: "Select",
+  pageSelected: "Selected",
+  readPages: "Pages",
+  readSlowest: "slowest",
+  readTotal: "total",
 };
 
 const es: typeof en = {
@@ -198,6 +205,13 @@ const es: typeof en = {
   passportPick: "Leer las páginas elegidas del pasaporte",
   passportPickNeed: "Elija al menos una página del pasaporte.",
   statusPick: "Elija páginas",
+  stillReading: "Todavía se están leyendo {n} páginas",
+  stillReadingOne: "Todavía se está leyendo 1 página",
+  pageSelect: "Elegir",
+  pageSelected: "Elegida",
+  readPages: "Páginas",
+  readSlowest: "la más lenta",
+  readTotal: "total",
 };
 
 export function t(lang: Lang) {

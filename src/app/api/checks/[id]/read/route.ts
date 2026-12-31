@@ -27,7 +27,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
               image_upright = null, read_rotation = 0, read_phase = null, reader_calls = 0, spread = false, first_json = null, second_json = null, third_json = null,
               read_attempt = 0, read_duration_ms = null, read_http_status = null, read_error_type = null,
               read_model = null, read_effort = null, read_prompt_tokens = null, read_completion_tokens = null,
-              attempt_log = '[]'::jsonb, read_started_ms = null
+              attempt_log = '[]'::jsonb, read_started_ms = null, read_seconds = null
        where check_id = $1`,
       [id],
     );

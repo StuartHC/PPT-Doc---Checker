@@ -4,6 +4,7 @@ import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
 import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
+import { chooseRotation } from "./orient";
 import { countUploadPages, pageLooksBlank, renderUploadPage, splitSpread } from "./pages";
 import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usableRead } from "./reader";
 import { yearFromExecution } from "./normalize";
@@ -62,6 +63,8 @@ export interface PageRow {
   read_started_ms?: number | null;
   read_rotation?: number | null;
   pick_suggested?: boolean | null;
+  read_seconds?: number | string | null;
+  orient_done?: boolean | null;
 }
 
 const ROLES: DocRole[] = ["passport", "cvs", "awb", "permit", "other", "export_certificate", "anexo_c"];
@@ -128,7 +131,7 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
             read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
-            read_rotation, first_json, second_json, third_json, spread, read_started_ms, attempt_log, pick_suggested
+            read_rotation, first_json, second_json, third_json, spread, read_started_ms, attempt_log, pick_suggested, read_seconds, orient_done
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -391,12 +394,13 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
     const rendered = await renderUploadPage(bytes, stored.mime, stored.filename, pageNumber);
     const passport = doc.role === "passport";
     const suggested = passport ? !(await pageLooksBlank(rendered.jpeg)) : null;
+    const oriented = passport ? await chooseRotation(rendered.jpeg, rendered.textLayer) : { rotateNeeded: 0 as const };
     const inserted = await sql<{ id: string }>(
-      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status, pick_suggested)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status, pick_suggested, read_rotation, orient_done)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        on conflict (document_id, page_number) do nothing
        returning id`,
-      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer, passport ? "hold" : "pending", suggested],
+      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer, passport ? "hold" : "pending", suggested, oriented.rotateNeeded, passport],
     );
     logEvent("prepare_page", {
       status: inserted.length ? "ok" : "exists",
@@ -481,7 +485,7 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   const batch = starters.slice(0, READ_PARALLEL);
   await Promise.all(batch.map(async (starter) => {
     const claimed = await sql<{ id: string }>(
-      `update pages set read_status = 'reading', read_started_at = now(), read_started_ms = $2
+      `update pages set read_status = 'reading', read_started_at = now(), read_started_ms = coalesce(read_started_ms, $2)
        where id = $1 and read_status = 'pending' returning id`,
       [starter.id, Date.now()],
     );
@@ -503,8 +507,10 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   const remaining = latest.filter((page) => ["pending", "orienting", "reading", "second", "third"].includes(page.read_status));
   const waitingForPages = latest.some((page) => page.read_status === "hold");
   const current = remaining[0] ?? latest.find((page) => page.read_status === "error");
-  if (remaining.length === 0) await finishDocuments(checkId);
-  else await touch(checkId, "reading");
+  if (remaining.length === 0) {
+    await finishDocuments(checkId);
+    if (!waitingForPages) await compareWhenReady(checkId, stage);
+  } else await touch(checkId, "reading");
   return {
     done: remaining.length === 0,
     waitingForPages,
@@ -570,8 +576,8 @@ async function startOne(page: ReadPage) {
       : null;
     if (textRead && !textMissingField(textRead, page.role)) {
       await sql(
-        `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_model = 'text', read_duration_ms = $3, read_http_status = 200, read_error_type = null, read_phase = 'done' where id = $1`,
-        [page.id, JSON.stringify(applyAwbYear(textRead, page.role)), Date.now() - started],
+        `update pages set read_status = 'read', extraction_json = $2::jsonb, error = null, read_model = 'text', read_duration_ms = $3, read_seconds = $4, read_http_status = 200, read_error_type = null, read_phase = 'done' where id = $1`,
+        [page.id, JSON.stringify(applyAwbYear(textRead, page.role)), Date.now() - started, pageSeconds(page, started)],
       );
       return;
     }
@@ -830,9 +836,9 @@ async function saveRead(page: ReadPage, read: PageRead, started: number, promptT
   const rotation = displayRotation([page.first_json, page.second_json, page.third_json, read]);
   await sql(
     `update pages set read_status = 'read', read_phase = 'done', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
-            read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null, read_rotation = $6,
+            read_started_at = null, read_duration_ms = $3, read_seconds = $7, read_http_status = 200, read_error_type = null, read_rotation = $6,
             read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
-    [page.id, JSON.stringify(read), Date.now() - started, promptTokens, completionTokens, rotation],
+    [page.id, JSON.stringify(read), Date.now() - started, promptTokens, completionTokens, rotation, pageSeconds(page, started)],
   );
 }
 
@@ -1024,6 +1030,20 @@ export async function recompareStored(checkId: string, stage: string): Promise<C
   }
   await finishDocuments(checkId);
   return runCompare(checkId, stage);
+}
+
+function pageSeconds(page: { read_started_ms?: number | null }, started: number): number {
+  const from = page.read_started_ms && page.read_started_ms < Date.now() ? page.read_started_ms : started;
+  return Math.max(0, Math.round((Date.now() - from) / 100) / 10);
+}
+
+async function compareWhenReady(checkId: string, stage: string) {
+  const docs = await listDocuments(checkId);
+  if (!docs.some((doc) => doc.role === "export_certificate")) return;
+  const pages = await listPages(checkId);
+  if (pages.some((page) => ["pending", "hold", "orienting", "reading", "second", "third"].includes(page.read_status))) return;
+  if (!pages.some((page) => page.read_status === "read")) return;
+  await runCompare(checkId, stage);
 }
 
 export async function runCompare(checkId: string, stage: string): Promise<CheckResult> {
