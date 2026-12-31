@@ -51,7 +51,37 @@ function matchParasite(rows: PageParasite[], target: PageParasite): PageParasite
 }
 
 function vaccineDisease(row: PageVaccine): string {
-  return (row.disease || row.table || "").toLowerCase();
+  const text = (row.disease || row.table || "").toLowerCase();
+  if (text.includes("lepto")) return "leptospirosis";
+  return text;
+}
+
+function vaccineFullness(row: PageVaccine): number {
+  return [row.dateGiven, row.validUntil, row.vaccineName, row.manufacturer, row.batch].filter(Boolean).length;
+}
+
+function mergeSameDate(rows: PageVaccine[]): PageVaccine[] {
+  const out: PageVaccine[] = [];
+  for (const row of rows) {
+    const existing = out.find((item) => vaccineDisease(item) === vaccineDisease(row) && item.dateGiven && item.dateGiven === row.dateGiven);
+    if (!existing) {
+      out.push(row);
+      continue;
+    }
+    const fuller = vaccineFullness(row) > vaccineFullness(existing) ? row : existing;
+    const weaker = fuller === row ? existing : row;
+    const merged = reconcileVaccine([fuller, weaker]);
+    merged.vaccineName = fuller.vaccineName || weaker.vaccineName;
+    merged.manufacturer = fuller.manufacturer || weaker.manufacturer;
+    merged.batch = fuller.batch || weaker.batch;
+    merged.validUntil = fuller.validUntil || weaker.validUntil;
+    if (fuller.vaccineName && weaker.vaccineName && fuller.vaccineName !== weaker.vaccineName) {
+      merged.readings = { ...(merged.readings ?? {}), vaccineName: [fuller.vaccineName, weaker.vaccineName] };
+      merged.confidence = "low";
+    }
+    out[out.indexOf(existing)] = merged;
+  }
+  return out;
 }
 
 function rowLooksSame(a: PageVaccine, b: PageVaccine): boolean {
@@ -173,8 +203,8 @@ function reconcilePet(pets: PagePet[]): PagePet {
     });
     return kept;
   };
-  pet.rabies = reconcileList("rabies");
-  pet.otherVaccines = reconcileList("otherVaccines");
+  pet.rabies = mergeSameDate(reconcileList("rabies"));
+  pet.otherVaccines = mergeSameDate(reconcileList("otherVaccines"));
   const keptParasites: PageParasite[] = [];
   first.parasites.forEach((row) => {
     const matched = pets.map((item) => matchParasite(item.parasites, row)).filter((item): item is PageParasite => Boolean(item));

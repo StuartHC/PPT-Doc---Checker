@@ -1254,7 +1254,24 @@ function compareProduct(
   earlier: Seen,
   source = "earlier papers",
 ) {
-  if (!exportSeen.value || !confident(exportSeen.confidence) || !earlier.value || !confident(earlier.confidence)) {
+  const same = Boolean(exportSeen.value && earlier.value && fold(exportSeen.value) === fold(earlier.value));
+  if (same && accepted(exportSeen) && accepted(earlier)) return;
+  if (same) {
+    findings.push(finding({
+      severity: "check",
+      field: en,
+      petLabel: label,
+      certificateValue: exportSeen.value,
+      earlierValue: earlier.value,
+      earlierSource: source,
+      messageEn: `${label}: Check this by eye. ${en} on the ${source} was read as ${earlier.value}.`,
+      messageEs: `${label}: Revíselo a ojo. ${es} en ${source} se leyó como ${earlier.value}.`,
+      pageId: exportSeen.pageId,
+      earlierPageId: earlier.pageId,
+    }));
+    return;
+  }
+  if (!exportSeen.value || !accepted(exportSeen) || !earlier.value || !accepted(earlier)) {
     findings.push(finding({
       severity: "unreadable",
       field: en,
@@ -1267,7 +1284,6 @@ function compareProduct(
     }));
     return;
   }
-  if (fold(exportSeen.value) === fold(earlier.value)) return;
   const severity = differenceSeverity(exportSeen, earlier);
   findings.push(finding({
     severity,
@@ -1408,12 +1424,17 @@ export function currentRabies(pets: PetFields[]): { row: VaccineRow | null; unre
   if (!parseDate(last.dateGiven.value) || last.dateGiven.confidence === "unreadable") return { row: null, unread: true };
   const dated = rows
     .map((row) => ({ row, date: parseDate(row.dateGiven.value) }))
-    .filter((item) => item.date);
+    .filter((item) => item.date && item.row.dateGiven.confidence !== "unreadable");
   if (dated.length === 0) return { row: null, unread: true };
-  dated.sort((a, b) => compareIso(a.date!, b.date!));
-  const newest = dated[dated.length - 1];
-  if (newest.row !== last && !parseDate(last.dateGiven.value)) return { row: null, unread: true };
-  return { row: newest.row, unread: false };
+  dated.sort((a, b) => compareIso(a.date!, b.date!) || rabiesScore(a.row) - rabiesScore(b.row));
+  const newestDate = dated[dated.length - 1].date;
+  const sameDate = dated.filter((item) => item.date === newestDate);
+  sameDate.sort((a, b) => rabiesScore(b.row) - rabiesScore(a.row));
+  return { row: sameDate[0].row, unread: false };
+}
+
+function rabiesScore(row: VaccineRow): number {
+  return [row.batch.value, row.vaccineName.value, row.manufacturer.value, row.validUntil.value].filter(Boolean).length;
 }
 
 function accepted(seenValue: Seen | undefined): boolean {
@@ -1723,6 +1744,13 @@ function groupProblems(findings: Finding[]): Finding[] {
   return findings;
 }
 
+function paperNames(source: string | null | undefined): string[] {
+  return (source ?? "")
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part && part !== "export certificate");
+}
+
 function groupSuspectValues(findings: Finding[]): Finding[] {
   const out: Finding[] = [];
   const seen = new Map<string, number>();
@@ -1739,11 +1767,17 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
       continue;
     }
     const current = out[index];
-    const papers = [...new Set([current.earlierSource, item.earlierSource, current.leftLabel, item.leftLabel, current.rightLabel, item.rightLabel].filter((value): value is string => Boolean(value)))];
+    const papers = new Map<string, string>();
+    for (const findingItem of [current, item]) {
+      for (const paper of paperNames(findingItem.earlierSource)) {
+        if (!papers.has(paper)) papers.set(paper, findingItem.earlierValue ?? "—");
+      }
+    }
+    const listed = [...papers.entries()].map(([paper, value]) => `${paper}: ${value}`);
     out[index] = {
       ...current,
-      earlierSource: papers.join(", "),
-      messageEn: `${item.petLabel}: Check this by eye. ${papers.join(", ")} do not all show the same microchip. Certificate: ${item.certificateValue ?? "—"}.`,
+      earlierSource: [...papers.keys()].join(", "),
+      messageEn: `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${item.certificateValue ?? current.certificateValue ?? "—"}. ${listed.join(". ")}.`,
       messageEs: `${item.petLabel}: Revíselo a ojo. El microchip no coincide en todos los papeles.`,
     };
   }

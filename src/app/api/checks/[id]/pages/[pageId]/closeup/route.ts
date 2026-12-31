@@ -26,7 +26,7 @@ export async function GET(
     const name = item.field.toLowerCase();
     return name === needle || needle.includes(name) || name.includes(needle.split(" ").slice(-1)[0] ?? needle);
   });
-  const reliable = field !== "owner" && region && region.w > 0.04 && region.h > 0.02 && region.w < 0.9 && region.h < 0.9;
+  const reliable = field !== "owner" && !page?.spread && region && region.w > 0.04 && region.h > 0.02 && region.w < 0.9 && region.h < 0.9;
   const cropped = reliable
     ? await cropEnlarge(image, region)
     : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });

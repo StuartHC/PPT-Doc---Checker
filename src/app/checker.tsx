@@ -762,7 +762,11 @@ function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: strin
         <input value={typed} onChange={(event) => setTyped(event.target.value)} placeholder={copy.typeValue} />
         <button className="ghost" type="button" onClick={() => typed.trim() && confirm(typed.trim(), "right")}>{copy.confirmEye}</button>
       </div>
-      {big && <img className="page-img" src={big} alt="" onClick={() => setBig(null)} />}
+      {big && (
+        <div className="zoom" onClick={() => setBig(null)}>
+          <img className="page-img" src={big} alt="" />
+        </div>
+      )}
     </div>
   );
 }
@@ -938,7 +942,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
               <button type="button" key={reading.path} onClick={() => chooseReading(reading)}>
                 <strong>{reading.label}</strong>
                 <div>{reading.value || "—"}</div>
-                {(reading.confidence === "low" || reading.confidence === "unreadable" || reading.confidence === "medium" || reading.ambiguous?.length) && (
+                {(reading.confidence === "low" || reading.confidence === "unreadable" || !reading.confidence || reading.ambiguous?.length) && (
                   <div className="muted small">{reading.confidence === "unreadable" || !reading.value ? copy.unreadValue : copy.lowValue}</div>
                 )}
               </button>
