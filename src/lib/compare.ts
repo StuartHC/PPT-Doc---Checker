@@ -67,8 +67,11 @@ export function compareShipment(input: CompareInput): CheckResult {
   requireDoc(findings, exportCert, "export certificate", "export_certificate", "export health certificate", "certificado de exportación", input.uploaded);
   if (uae) requireDoc(findings, permit, "permit", "permit", "UAE import permit", "permiso de importación de EAU", input.uploaded);
 
+  const unreadByFile = new Map((input.uploaded ?? []).map((doc) => [doc.filename, new Set(doc.unreadPages ?? [])]));
   for (const doc of docs) {
+    const unread = unreadByFile.get(doc.filename) ?? new Set<number>();
     for (const page of doc.unreadablePages) {
+      if (unread.has(page)) continue;
       findings.push(finding({
         severity: "unreadable",
         field: "page",

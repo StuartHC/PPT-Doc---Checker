@@ -93,6 +93,7 @@ const en = {
   statusError: "Could not read",
   tapToCorrect: "Tap to correct this value",
   resultPending: "Upload the earlier papers and the certificate, then check the certificate to see the result.",
+  resultUnread: "Some pages still need to be read before the certificate can be checked.",
 };
 
 const es: typeof en = {
@@ -188,6 +189,7 @@ const es: typeof en = {
   statusError: "No se pudo leer",
   tapToCorrect: "Toque para corregir este valor",
   resultPending: "Suba los papeles anteriores y el certificado, y luego compruebe el certificado para ver el resultado.",
+  resultUnread: "Todavía faltan páginas por leer antes de revisar el certificado.",
 };
 
 export function t(lang: Lang) {

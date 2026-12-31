@@ -238,7 +238,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           body: JSON.stringify({ retry: retry && guard === 1 }),
         });
         const data = await res.json().catch(() => ({}));
-        if (!res.ok) throw new Error(data.error || copy.readStopped);
+        if (!res.ok) throw new Error(data.error || `${copy.readStopped} (${res.status})`);
         const pageBit = data.filename ? `${data.filename}, ${copy.page} ${data.pageNumber ?? ""} / ${data.pageCount ?? ""}` : copy.reading;
         setBusy(`${copy.reading} ${pageBit} · ${data.pagesDone ?? 0} / ${data.pagesTotal ?? 0} ${copy.pagesDone}`);
         await refreshDetail(checkId);
@@ -266,11 +266,19 @@ export function Checker({ checkId }: { checkId?: string }) {
     setError("");
     setCanRetryRead(false);
     setDetail((current) => current ? { ...current, check: { ...current.check, result_json: null, outcome: null } } : current);
-    await fetch(`/api/checks/${checkId}/read`, {
+    const reset = await fetch(`/api/checks/${checkId}/read`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ reread: true }),
     });
+    const resetBody = await reset.json().catch(() => ({}));
+    if (!reset.ok) {
+      setBusy("");
+      setCanRetryRead(true);
+      setError(resetBody.error || `${copy.readStopped} (${reset.status})`);
+      await refreshDetail(checkId);
+      return;
+    }
     await refreshDetail(checkId);
     setBusy("");
     await readAll(false);
@@ -417,7 +425,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           {step === 3 && !result && (
             <section className="card">
               <h2>{copy.step3}</h2>
-              <p className="muted">{busy ? copy.readingPages : detail.pages.length > 0 && detail.pages.every((page) => page.read_status === "read" || page.read_status === "error") ? copy.readyToCheck : copy.resultPending}</p>
+              <p className="muted">{busy ? copy.readingPages : detail.pages.length > 0 && detail.pages.every((page) => page.read_status === "read" || page.read_status === "error") ? copy.readyToCheck : detail.documents.length > 0 ? copy.resultUnread : copy.resultPending}</p>
               <button className="primary" type="button" onClick={() => { setStep(hasExport ? 2 : 1); setStepChosen(true); }}>
                 {hasExport ? copy.step2 : copy.step1}
               </button>
@@ -472,7 +480,7 @@ export function Checker({ checkId }: { checkId?: string }) {
               const doc = detail.documents.find((item) => item.id === page.document_id);
               return (
                 <p className="small" key={page.id}>
-                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}
+                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}{page.error ? ` · ${page.error}` : ""}
                 </p>
               );
             })}
