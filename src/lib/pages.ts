@@ -216,8 +216,8 @@ export async function shrinkForModel(jpeg: Buffer, roleHint = ""): Promise<Buffe
   const meta = await sharp(jpeg).metadata();
   const longEdge = Math.max(meta.width ?? 0, meta.height ?? 0);
   const passport = roleHint === "passport";
-  const maxEdge = passport ? 1100 : 1600;
-  const quality = passport ? 68 : 78;
+  const maxEdge = passport ? 900 : 1400;
+  const quality = passport ? 70 : 76;
   if (!passport && jpeg.length <= 1_200_000 && longEdge <= maxEdge) return jpeg;
   if (passport && longEdge <= maxEdge && jpeg.length <= 700_000) return jpeg;
   return sharp(jpeg)

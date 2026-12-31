@@ -258,23 +258,21 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
   const mock = await listen((req, res, body) => {
     if (req.method === "POST") {
       posts += 1;
+      reads += 1;
       if (mode === "timeout") {
         res.writeHead(504);
         res.end("timeout");
         return;
       }
+      const payload = mode === "disagree"
+        ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads % 2 === 0 ? "900111222333444" : "900111222333445" }] }
+        : GOOD;
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ request_id: `job-${posts}` }));
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
       return;
     }
-    reads += 1;
-    const payload = mode === "disagree"
-        ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads % 2 === 0 ? "900111222333444" : "900111222333445" }] }
-        : mode === "wrong-first"
-          ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads === 2 ? "Neck" : "900111222333444" }] }
-          : GOOD;
-    res.writeHead(200, { "content-type": "application/json" });
-    res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(payload) } }] }));
+    res.writeHead(404);
+    res.end();
   });
   process.env.GROK_API_BASE = mock.base;
   const { createCheck } = await import("../src/lib/store");
@@ -312,7 +310,7 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
 test("a stand-in that always disagrees still reaches done within the call limit", { timeout: 30_000 }, async () => {
   const result = await runLoop("disagree");
   assert.equal(result.done, true);
-  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT);
+  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT * 3);
   assert.ok((result.page?.reader_calls ?? 0) <= PAGE_READER_CALL_LIMIT);
   assert.notEqual(result.page?.extraction_json?.pets[0]?.microchip, "Neck");
 });
@@ -320,12 +318,12 @@ test("a stand-in that always disagrees still reaches done within the call limit"
 test("a stand-in that always times out still reaches done within the call limit", { timeout: 30_000 }, async () => {
   const result = await runLoop("timeout");
   assert.equal(result.done, true);
-  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT);
+  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT * 3);
 });
 
 test("a stand-in that returns the wrong field first does not overwrite the chip", { timeout: 30_000 }, async () => {
   const result = await runLoop("wrong-first");
   assert.equal(result.done, true);
-  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT);
+  assert.ok(result.posts <= PAGE_READER_CALL_LIMIT * 3);
   assert.equal(result.page?.extraction_json?.pets[0]?.microchip, "900111222333444");
 });

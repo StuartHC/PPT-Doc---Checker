@@ -290,7 +290,7 @@ export function sanitizePage(page: PageRead): PageRead {
     pet.microchip = chip.unread ? null : chip.value;
     if (chip.unread) next.fieldConfidence.microchip = "unreadable";
     else if (chip.flagged) next.fieldConfidence.microchip = "low";
-    if (pet.breed && pet.name && pet.breed.trim().toLowerCase() === pet.name.trim().toLowerCase()) {
+    if (pet.breed && !looksLikeBreed(pet.breed, pet.name)) {
       pet.breed = null;
       next.fieldConfidence.breed = "unreadable";
     }
@@ -367,6 +367,16 @@ export function joinHalves(left: PageRead, right: PageRead): PageRead {
   }
   merged.readable = left.readable || right.readable;
   return merged;
+}
+
+const BREED_WORDS = /\b(cross|mix|mixed|terrier|shepherd|retriever|spaniel|hound|mastiff|poodle|collie|husky|labrador|boxer|beagle|dachshund|chihuahua|bulldog|pomeranian|shih|tzu|maltese|rottweiler|doberman|dane|corgi|akita|shiba|greyhound|whippet|setter|pointer|sheepdog|cattle|domestic|shorthair|longhair|persian|siamese|bengal|ragdoll|maine|coon|tabby|breed|dog|cat|canine|feline|mestizo|cruzado)\b/i;
+
+export function looksLikeBreed(value: string, petName?: string | null): boolean {
+  const breed = value.replace(/\s+/g, " ").trim();
+  if (!breed) return false;
+  if (petName && breed.toLowerCase() === petName.trim().toLowerCase()) return false;
+  if (BREED_WORDS.test(breed)) return true;
+  return /\bx\b/i.test(breed);
 }
 
 export function markPageUncertain(page: PageRead): PageRead {

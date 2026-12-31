@@ -152,6 +152,25 @@ test("import permit text yields the chip and the breed beside it", () => {
   assert.equal(page?.pets[0]?.breed, "Labrador");
 });
 
+test("a pet name in the permit breed field is unread, not a problem", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "permit")!.pets[0].breed = S("Nala", "permit");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => item.field === "breed" && item.severity === "problem"), false);
+  assert.ok(result.findings.some((item) => item.field === "breed" && item.severity === "unreadable"));
+});
+
+test("a failed certificate page does not become a missing vaccination problem", () => {
+  const documents = cleanSet();
+  const result = compareShipment({
+    destination: "AE",
+    documents,
+    uploaded: [{ role: "export_certificate", read: true, filename: "export_certificate.pdf", unreadPages: [3] }],
+  });
+  assert.equal(result.findings.some((item) => /does not show a .* vaccination/.test(item.messageEn)), false);
+  assert.ok(result.findings.some((item) => item.field === "vaccinations" && item.severity === "unreadable"));
+});
+
 test("an unread export certificate cannot be treated as a missing vaccine", () => {
   const documents = cleanSet();
   const exportDoc = documents.find((item) => item.role === "export_certificate")!;

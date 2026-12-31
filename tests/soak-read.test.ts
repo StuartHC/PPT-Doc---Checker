@@ -73,11 +73,8 @@ soak("20 pages finish with random reader latency and a 10% reader 504 rate", { t
     }
     if (req.method === "POST") {
       posts += 1;
-      const id = `soak-${posts}`;
-      const latency = 5_000 + Math.floor(Math.random() * 85_001);
-      jobs.set(id, { readyAt: Date.now() + latency });
       res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ request_id: id }));
+      res.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify(PAGE) } }] }));
       return;
     }
     const id = decodeURIComponent(req.url?.split("/").pop() ?? "");
@@ -143,6 +140,6 @@ soak("20 pages finish with random reader latency and a 10% reader 504 rate", { t
   assert.equal(done, true);
   assert.equal(stuck.length, 0);
   assert.ok(maxRouteMs < 15_000, `a read step took ${maxRouteMs} ms`);
-  assert.ok(paid <= 40 + start504 + 4, `paid calls ${paid} exceeded 2 per page plus start retries`);
-  assert.ok(paid >= 40, `paid calls ${paid} were fewer than the two reads each passport page needs`);
+  assert.ok(paid <= 20 + start504 + 4, `paid calls ${paid} exceeded one read per page plus retries`);
+  assert.ok(paid >= 20, `paid calls ${paid} were fewer than one read per page`);
 });
