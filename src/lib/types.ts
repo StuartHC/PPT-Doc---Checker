@@ -89,6 +89,7 @@ export interface PageRead {
   readable: boolean;
   orientation: "upright" | "rotated" | "unknown";
   rotateNeeded?: 0 | 90 | 180 | 270;
+  spread?: boolean;
   docKind: string;
   historical: boolean;
   certificateNumber: string | null;

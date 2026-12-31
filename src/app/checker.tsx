@@ -41,6 +41,7 @@ type PageInfo = {
   read_prompt_tokens: number | null;
   read_completion_tokens: number | null;
   read_rotation?: number | null;
+  read_started_ms?: number | null;
   first_json?: unknown;
   second_json?: unknown;
   third_json?: unknown;
@@ -480,7 +481,7 @@ export function Checker({ checkId }: { checkId?: string }) {
               const doc = detail.documents.find((item) => item.id === page.document_id);
               return (
                 <p className="small" key={page.id}>
-                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? "—"} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}{page.error ? ` · ${page.error}` : ""}
+                  {doc?.filename} · {copy.page} {page.page_number} · {page.read_status} · attempts {page.read_attempt ?? 0} · {page.read_model ?? "—"} · {page.read_effort ?? "—"} · {page.read_fallback ?? "—"} · {page.read_duration_ms ?? (page.read_started_ms ? Date.now() - page.read_started_ms : "—")} ms · {page.read_http_status ?? "—"} · {page.read_error_type ?? "—"} · tokens {page.read_prompt_tokens ?? "—"}/{page.read_completion_tokens ?? "—"}{page.error ? ` · ${page.error}` : ""}
                 </p>
               );
             })}

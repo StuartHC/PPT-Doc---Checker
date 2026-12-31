@@ -270,9 +270,7 @@ async function runLoop(mode: "disagree" | "timeout" | "wrong-first") {
       return;
     }
     reads += 1;
-    const payload = reads === 1
-      ? { rotateNeeded: 0, spread: false }
-      : mode === "disagree"
+    const payload = mode === "disagree"
         ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads % 2 === 0 ? "900111222333444" : "900111222333445" }] }
         : mode === "wrong-first"
           ? { ...GOOD, pets: [{ ...GOOD.pets[0], microchip: reads === 2 ? "Neck" : "900111222333444" }] }

@@ -9,6 +9,7 @@ export const READ_REQUEST_BUDGET_MS = 20_000;
 export const DEFERRED_START_BUDGET_MS = 15_000;
 export const DEFERRED_POLL_BUDGET_MS = 10_000;
 export const READ_PARALLEL = 3;
+export const DEFERRED_STUCK_MS = 180_000;
 
 /** Hard caps. A page may use more than 4 calls only when it is a two-page spread read as halves. */
 export const PAGE_READER_CALL_LIMIT = 4;
