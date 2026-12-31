@@ -37,6 +37,7 @@ export function pickCloseupRegion(regions: FieldRegion[] | undefined, field: str
     const line = regions.find((item) => item.field.toLowerCase().includes(kind) && item.field.toLowerCase().includes("parasite"));
     return usable(line) ? line! : null;
   }
+  if (needle.includes("microchip")) return null;
   const loose = regions.find((item) => {
     const name = item.field.toLowerCase();
     return name.includes(needle.split(" ").slice(-1)[0] ?? needle);

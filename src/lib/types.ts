@@ -82,6 +82,7 @@ export interface DocExtraction {
   pets: PetFields[];
   unreadablePages: number[];
   notes: string[];
+  chipSightings?: { value: string; page?: number; pageId?: string; confidence: Confidence; agreed?: boolean }[];
 }
 
 export interface PageRead {

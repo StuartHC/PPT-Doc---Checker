@@ -24,7 +24,7 @@ import {
   speciesGroup,
   yearFromExecution,
 } from "./normalize";
-import { distinctChips, mergeAnimalPages } from "./extract";
+import { declaresSeveralAnimals, distinctChips, mergeAnimalPages } from "./extract";
 import { renderMessage } from "./message";
 import type {
   CheckResult,
@@ -114,6 +114,7 @@ export function compareShipment(input: CompareInput): CheckResult {
   noteChipConflict(findings, passportDoc, "passport", "pasaporte");
   noteChipConflict(findings, cvsDoc, "CVS", "CVS");
   noteChipConflict(findings, exportDoc, "export certificate", "certificado de exportación");
+  noteCertificateConsistency(findings, exportDoc, [passportDoc, cvsDoc, permitDoc]);
 
   const exportPets = exportDoc.pets.length ? exportDoc.pets : [blankPet()];
   const earlierPets = collectEarlierPets(passportDoc, cvsDoc, permitDoc);
@@ -195,6 +196,16 @@ function comparePet(args: {
   const exportRabies = exportCurrent.unread ? null : exportCurrent.row;
   if (passportDoc) compareRabiesAgainst(findings, label, exportRabies, passportPet, "passport", departureDate, true);
   if (cvsDoc) compareRabiesAgainst(findings, label, exportRabies, cvsPet, "CVS", departureDate, true);
+  const passportBatch = passportPet ? currentRabies([passportPet]).row?.batch : undefined;
+  const cvsBatch = cvsPet ? currentRabies([cvsPet]).row?.batch : undefined;
+  for (const row of exportPet.rabies) {
+    if (passportBatch?.value && row.batch.value && normalizeBatch(row.batch.value) !== normalizeBatch(passportBatch.value)) {
+      compareBatch(findings, label, row.batch, passportBatch, "passport");
+    }
+    if (cvsBatch?.value && row.batch.value && normalizeBatch(row.batch.value) !== normalizeBatch(cvsBatch.value)) {
+      compareBatch(findings, label, row.batch, cvsBatch, "CVS");
+    }
+  }
   compareRabiesPapers(findings, label, passportPet, cvsPet);
   void earlier;
 
@@ -374,10 +385,105 @@ function compareHistory(findings: Finding[], exportDoc: DocExtraction, history: 
   }
 }
 
+function chipLengthNote(left: string | null | undefined, right: string | null | undefined): string {
+  const a = left ?? "";
+  const b = right ?? "";
+  if (!a || !b || a.length === b.length) return "";
+  if (a.length < b.length) return " Missing a digit.";
+  return " Extra digit.";
+}
+
+function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtraction, earlierDocs: (DocExtraction | null)[]) {
+  const sightings = (exportDoc.chipSightings ?? []).filter((item) => normalizeChip(item.value));
+  const distinct = [...new Map(sightings.map((item) => [normalizeChip(item.value)!, item])).values()];
+  if (distinct.length > 1) {
+    const listed = sightings.map((item) => `page ${item.page ?? "?"} ${item.value}`).join(", ");
+    findings.push(finding({
+      severity: "problem",
+      field: "microchip",
+      certificateValue: distinct[0].value,
+      earlierValue: distinct[1].value,
+      earlierSource: "export certificate",
+      messageEn: `The certificate shows two different microchips: ${listed}.`,
+      messageEs: `El certificado muestra dos microchips distintos: ${listed}.`,
+      pageId: sightings[0]?.pageId,
+      earlierPageId: sightings.find((item) => item.pageId && item.pageId !== sightings[0]?.pageId)?.pageId,
+      pictures: sightings.filter((item) => item.pageId).map((item) => ({ pageId: item.pageId!, label: `export certificate page ${item.page ?? ""}`.trim(), field: "microchip" })),
+    }));
+  }
+  const othersFull = earlierDocs.filter(Boolean).every((doc) => {
+    const chip = normalizeChip(doc!.pets[0]?.microchip.value);
+    return !chip || chip.length === 15;
+  });
+  for (const sighting of sightings) {
+    const digits = normalizeChip(sighting.value) ?? "";
+    if (digits.length === 15) continue;
+    const confirmed = sighting.agreed !== false || othersFull;
+    findings.push(finding({
+      severity: confirmed ? "problem" : "check",
+      field: "microchip format",
+      certificateValue: sighting.value,
+      messageEn: `Microchip has ${digits.length} digits, it should have 15.`,
+      messageEs: `El microchip tiene ${digits.length} dígitos y debe tener 15.`,
+      pageId: sighting.pageId,
+      pictures: sighting.pageId ? [{ pageId: sighting.pageId, label: `export certificate page ${sighting.page ?? ""}`.trim(), field: "microchip" }] : undefined,
+    }));
+  }
+  const rows = exportDoc.pets.flatMap((pet) => [...pet.rabies, ...pet.otherVaccines]);
+  for (let i = 0; i < rows.length; i++) {
+    for (let j = i + 1; j < rows.length; j++) {
+      const left = rows[i];
+      const right = rows[j];
+      const sameProduct = Boolean(left.vaccineName.value && right.vaccineName.value && sameText(left.vaccineName.value, right.vaccineName.value));
+      const sameDay = Boolean(parseDate(left.dateGiven.value) && parseDate(left.dateGiven.value) === parseDate(right.dateGiven.value));
+      const leftBatch = normalizeBatch(left.batch.value);
+      const rightBatch = normalizeBatch(right.batch.value);
+      if (!sameProduct || !sameDay || !leftBatch || !rightBatch || leftBatch === rightBatch) continue;
+      findings.push(finding({
+        severity: "problem",
+        field: "rabies batch",
+        certificateValue: left.batch.value,
+        earlierValue: right.batch.value,
+        earlierSource: "export certificate",
+        messageEn: `The certificate shows the same vaccine product on the same date with two different batches. Export certificate: ${left.batch.value} and ${right.batch.value}. ${earlierDocs.filter(Boolean).map((doc) => {
+        const batch = currentRabies(doc!.pets).row?.batch.value;
+        if (!batch) return "";
+        const label = doc!.role === "cvs" ? "CVS" : doc!.role === "permit" ? "Import permit" : "Passport";
+        const matches = normalizeBatch(batch) === normalizeBatch(left.batch.value) || normalizeBatch(batch) === normalizeBatch(right.batch.value);
+        return `${label}: ${batch}${matches && normalizeBatch(batch) !== normalizeBatch(left.batch.value) ? " (does not match the certificate)" : matches ? " (matches the certificate)" : " (does not match the certificate)"}`;
+      }).filter(Boolean).join(". ")}.`,
+        messageEs: `El certificado muestra el mismo producto en la misma fecha con dos lotes distintos: ${left.batch.value} y ${right.batch.value}.`,
+        pageId: left.batch.pageId,
+        earlierPageId: right.batch.pageId,
+        pictures: [left.batch.pageId, right.batch.pageId].filter((pageId): pageId is string => Boolean(pageId)).map((pageId) => ({ pageId, label: "export certificate", field: "rabies batch" })),
+      }));
+      return;
+    }
+  }
+}
+
+function dedupeFindings(findings: Finding[]): Finding[] {
+  const out: Finding[] = [];
+  const seen = new Set<string>();
+  for (const item of findings) {
+    if (item.severity !== "unreadable" && item.severity !== "missing") {
+      out.push(item);
+      continue;
+    }
+    const key = `${item.petLabel}|${item.field}|${item.severity}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
 function noteChipConflict(findings: Finding[], doc: DocExtraction | null, en: string, es: string) {
   if (!doc) return;
+  if (doc.role === "export_certificate" && doc.pets.length < 2) return;
   const chips = distinctChips(doc.pets);
   if (chips.length < 2) return;
+  if (!declaresSeveralAnimals(doc.pets) && doc.role !== "passport") return;
   findings.push(finding({
     severity: "unreadable",
     field: "microchip",
@@ -453,7 +559,7 @@ function compareChipAgainst(
     }));
     return;
   }
-  if (!exportChip.value || !confident(exportChip.confidence)) {
+  if (!exportChip.value) {
     findings.push(finding({
       severity: "unreadable",
       field: "microchip",
@@ -491,9 +597,8 @@ function compareChipAgainst(
   const short = !exportDigits || exportDigits.length !== 15 || !earlierDigits || earlierDigits.length !== 15;
   if (exportDigits && exportDigits === earlierDigits && !short) return;
   const diffs = digitDiffs(exportChip.value, earlier.value);
-  const severity = handwritten(earlier) || !accepted(earlier) || differenceSeverity(exportChip, earlier) === "check" ? "check" : "problem";
-  const digitNote = short ? " The number is not 15 digits." : "";
-  const digitNoteEs = short ? " El número no tiene 15 dígitos." : "";
+  const lengthNote = chipLengthNote(exportDigits, earlierDigits);
+  const severity = handwritten(earlier) || !accepted(earlier) ? "check" : "problem";
   findings.push(finding({
     severity,
     field: "microchip",
@@ -502,13 +607,13 @@ function compareChipAgainst(
     earlierValue: earlier.value,
     earlierSource: source,
     messageEn: severity === "check"
-      ? diffs > 0 && diffs <= 2
+      ? handwritten(earlier) && diffs > 0 && diffs <= 2
         ? `${label}: Check this by eye. The ${source} handwriting reads ${digitWord(diffs)} differently.`
-        : `${label}: Check this by eye. The microchip on the certificate and the ${source} do not agree.${digitNote}`
-      : `${label}: the microchip does not match the ${source}.${digitNote}`,
+        : `${label}: Check this by eye. The microchip on the certificate and the ${source} do not agree.${lengthNote}`
+      : `${label}: the microchip does not match the ${source}.${lengthNote}`,
     messageEs: severity === "check"
-      ? `${label}: Revíselo a ojo. El microchip del certificado y de ${source} no coincide.${digitNoteEs}`
-      : `${label}: el microchip no coincide con ${source}.${digitNoteEs}`,
+      ? `${label}: Revíselo a ojo. El microchip del certificado y de ${source} no coincide.`
+      : `${label}: el microchip no coincide con ${source}.`,
     pageId: exportChip.pageId,
     earlierPageId: earlier.pageId,
     documentId: exportDoc.documentId,
@@ -1275,7 +1380,7 @@ function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earl
     return;
   }
   if (normalizeBatch(exportSeen.value) && normalizeBatch(exportSeen.value) === normalizeBatch(earlier.value)) return;
-  if (!exportSeen.value || !confident(exportSeen.confidence)) {
+  if (!exportSeen.value) {
     findings.push(unreadableField(label, "rabies batch", "lote de rabia", exportSeen));
     return;
   }
@@ -1324,7 +1429,7 @@ function compareBatch(findings: Finding[], label: string, exportSeen: Seen, earl
     return;
   }
   if (normalizeBatch(exportSeen.value) !== normalizeBatch(earlier.value)) {
-    const severity = differenceSeverity(exportSeen, earlier);
+    const severity = handwritten(earlier) || earlier.confidence !== "high" || earlier.agreed === false ? "check" : "problem";
     findings.push(finding({
       severity,
       field: "rabies batch",
@@ -1740,7 +1845,10 @@ export function mergeDocs(docs: DocExtraction[], role: DocRole): DocExtraction {
   for (const doc of docs) {
     for (const pet of doc.pets) collected.push(clonePet(pet));
   }
-  merged.pets = mergeAnimalPages(collected, role === "other");
+  merged.pets = mergeAnimalPages(collected, role === "other", role);
+  merged.chipSightings = docs.flatMap((doc) => doc.chipSightings?.length
+    ? doc.chipSightings
+    : doc.pets.flatMap((pet) => pet.microchip.value ? [{ value: pet.microchip.value, page: pet.microchip.page, pageId: pet.microchip.pageId, confidence: pet.microchip.confidence, agreed: pet.microchip.agreed }] : []));
   merged.historical = docs.every((doc) => doc.historical);
   return merged;
 }
@@ -1975,7 +2083,7 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
     const listed = differing.map(([paper, value]) => `${paper}: ${value}`);
     const diffs = differing.length === 1 ? digitDiffs(certificate, differing[0][1]) : 0;
     const printedDiff = differing.some(([paper]) => paper !== "CVS" && paper !== "cvs");
-    const severity = !printedDiff || current.severity !== "problem" ? "check" : "problem";
+    const severity = !printedDiff ? "check" : "problem";
     out[index] = {
       ...current,
       severity,
@@ -1984,7 +2092,7 @@ function groupSuspectValues(findings: Finding[]): Finding[] {
       rightLabel: differing.length === 1 ? differing[0][0] : current.rightLabel,
       certificateValue: certificate,
       messageEn: sentence(severity === "check"
-        ? diffs > 0 && diffs <= 2
+        ? diffs > 0 && diffs <= 2 && /cvs/i.test(differing[0][0])
           ? `${item.petLabel}: Check this by eye. The ${differing[0][0]} handwriting reads ${digitWord(diffs)} differently.`
           : `${item.petLabel}: Check this by eye. The microchip is not the same on every paper. Certificate: ${certificate || "—"}. ${listed.join(". ")}.`
         : `${item.petLabel}: The microchip does not match. Certificate: ${certificate || "—"}. ${listed.join(". ")}.`),
@@ -2087,12 +2195,12 @@ function yearsApart(left: string, right: string): number {
 function flagSeenDate(seenValue: Seen, anchors: string[], peers: Seen[], departure: string | null) {
   const iso = parseDate(seenValue.value);
   if (!iso) return;
-  const far = anchors.some((anchor) => yearsApart(iso, anchor) >= 5);
   const peerMatch = peers.some((peer) => {
     const other = parseDate(peer.value);
-    return Boolean(other && dayMonth(peer.value) === dayMonth(seenValue.value) && other.slice(0, 4) !== iso.slice(0, 4) && (!departure || yearsApart(other, departure) < 5));
+    return Boolean(other && dayMonth(peer.value) === dayMonth(seenValue.value) && yearsApart(iso, other) >= 5 && (!departure || yearsApart(other, departure) < 5));
   });
-  if (far && peerMatch) {
+  void anchors;
+  if (peerMatch) {
     seenValue.confidence = "low";
     seenValue.implausible = true;
   }
@@ -2108,17 +2216,7 @@ function flagImplausibleDates(documents: DocExtraction[], departure: string | nu
       for (const row of [...pet.rabies, ...pet.otherVaccines]) {
         flagSeenDate(row.dateGiven, anchors, peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.dateGiven)), departure);
         flagSeenDate(row.validUntil, anchors, peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.validUntil)), departure);
-        const until = parseDate(row.validUntil.value);
-        const peerCurrent = peers((item) => [...item.rabies, ...item.otherVaccines].map((entry) => entry.validUntil)).some((peer) => {
-          const other = parseDate(peer.value);
-          return Boolean(other && departure && compareIso(other, departure) >= 0);
-        });
-        if (until && departure && compareIso(until, departure) < 0 && peerCurrent) {
-          row.validUntil.confidence = "low";
-          row.validUntil.implausible = true;
-          row.dateGiven.confidence = "low";
-          row.dateGiven.implausible = true;
-        }
+        void departure;
       }
       for (const row of pet.parasites) {
         flagSeenDate(row.date, anchors, peers((item) => item.parasites.map((entry) => entry.date)), departure);
@@ -2162,12 +2260,15 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
     remember(item);
     const pictures = [...(current.pictures ?? []), ...(item.pictures ?? []), ...pictureList(current), ...pictureList(item)];
     const uniquePictures = pictures.filter((picture, pictureIndex) => pictures.findIndex((other) => other.pageId === picture.pageId && other.label === picture.label) === pictureIndex);
-    const printedDiff = [...papers.entries()].some(([paper, value]) => paper !== "CVS" && paper !== "cvs" && paper !== "export certificate" && value !== (current.certificateValue ?? ""));
-    const severity = (current.severity === "problem" || item.severity === "problem") && printedDiff ? "problem" : "check";
     const certificate = papers.get("export certificate") ?? current.certificateValue ?? "";
-    const listed = [...papers.entries()].map(([paper, value]) => {
+    const earlierPapers = [...papers.entries()].filter(([paper]) => paper !== "export certificate");
+    const agreeingAgainst = earlierPapers.filter(([, value]) => !valuesMatch(item.field, certificate, value));
+    const twoAgree = agreeingAgainst.some(([, value], index) => agreeingAgainst.slice(index + 1).some(([, other]) => valuesMatch(item.field, value, other)));
+    const printedDiff = earlierPapers.some(([paper, value]) => paper !== "CVS" && paper !== "cvs" && !valuesMatch(item.field, certificate, value));
+    const severity = twoAgree || ((current.severity === "problem" || item.severity === "problem") && printedDiff) ? "problem" : "check";
+    const listed = [["export certificate", certificate] as const, ...earlierPapers].map(([paper, value]) => {
       const matches = paper !== "export certificate" && valuesMatch(item.field, certificate, value);
-      return `${paperLabel(paper)}: ${value}${matches ? " (matches)" : ""}`;
+      return `${paperLabel(paper)}: ${value}${paper !== "export certificate" ? (matches ? " (matches the certificate)" : " (does not match the certificate)") : ""}`;
     }).join(". ");
     const distinct = [...new Set([...papers.values()].filter((value) => value && value !== "—"))];
     out[index] = {
@@ -2232,8 +2333,9 @@ function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[
     const involved = seenValues.filter((seenValue) => seenValue.value && (seenValue.value === item.certificateValue || seenValue.value === item.earlierValue || (item.earlierValue ?? "").split(";").map((part) => part.trim()).includes(seenValue.value)));
     const printedSupport = involved.some((seenValue) => seenValue.value !== item.certificateValue && !seenValue.handwritten && seenValue.documentRole !== "cvs" && seenValue.confidence === "high" && seenValue.agreed !== false && !seenValue.implausible);
     const certificate = involved.find((seenValue) => seenValue.documentRole === "export_certificate" && seenValue.value === item.certificateValue);
-    const certificateOk = !certificate || (certificate.confidence === "high" && certificate.agreed !== false && !certificate.implausible);
-    if (printedSupport && certificateOk) return item;
+    const certificateOk = !certificate || !certificate.implausible;
+    const internal = /certificate shows two different|Microchip has \d+ digits|same vaccine/i.test(item.messageEn);
+    if (internal || (printedSupport && certificateOk)) return item;
     const messageEn = /check this by eye/i.test(item.messageEn) ? item.messageEn : item.messageEn.replace(/^([^:]+:\s*)?/, (lead) => `${lead}Check this by eye. `);
     return { ...item, severity: "check" as const, messageEn: sentence(messageEn), pictures: item.pictures ?? pictureList({ ...item, severity: "check" }) };
   });
@@ -2241,33 +2343,47 @@ function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[
 
 function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
   return findings.map((item) => {
+    if (/certificate shows two different|Microchip has \d+ digits|same vaccine product/i.test(item.messageEn)) return item;
     if (!["rabies date", "rabies valid until", "rabies batch", "microchip"].includes(item.field)) return item;
     if (item.severity !== "check" && item.severity !== "problem") return item;
-    const papers: { name: string; value: string; implausible: boolean }[] = [];
+    const papers: { name: string; value: string; implausible: boolean; confidence: string }[] = [];
     for (const doc of docs) {
       if (!["export_certificate", "passport", "cvs", "permit"].includes(doc.role)) continue;
-      const pet = doc.pets[0];
+      const pet = doc.role === "export_certificate" ? mergeAnimalPages(doc.pets.map((item) => item), false, "export_certificate")[0] : doc.pets[0];
       if (!pet) continue;
       const row = currentRabies([pet]).row;
-      const seenValue = item.field === "microchip" ? pet.microchip : item.field === "rabies batch" ? row?.batch : item.field === "rabies valid until" ? row?.validUntil : row?.dateGiven;
+      const oddBatch = item.field === "rabies batch"
+        ? pet.rabies.find((entry) => entry.batch.value && pet.otherVaccines.some((other) => parseDate(other.dateGiven.value) === parseDate(entry.dateGiven.value) && normalizeBatch(other.batch.value) && normalizeBatch(other.batch.value) !== normalizeBatch(entry.batch.value)))?.batch
+        : undefined;
+      const seenValue = item.field === "microchip" ? pet.microchip : item.field === "rabies batch" ? (doc.role === "export_certificate" ? oddBatch ?? row?.batch : row?.batch) : item.field === "rabies valid until" ? row?.validUntil : row?.dateGiven;
       if (!seenValue?.value) continue;
-      papers.push({ name: doc.role === "export_certificate" ? "export certificate" : doc.role === "cvs" ? "CVS" : doc.role === "permit" ? "import permit" : doc.role, value: seenValue.value, implausible: Boolean(seenValue.implausible) });
+      papers.push({ name: doc.role === "export_certificate" ? "export certificate" : doc.role === "cvs" ? "CVS" : doc.role === "permit" ? "import permit" : doc.role, value: seenValue.value, implausible: Boolean(seenValue.implausible), confidence: seenValue.confidence });
     }
     if (papers.length < 2) return item;
     const certificate = papers.find((paper) => paper.name === "export certificate")?.value ?? item.certificateValue ?? "";
-    const listed = papers.map((paper) => `${paperLabel(paper.name)}: ${paper.value}${paper.name !== "export certificate" && valuesMatch(item.field, certificate, paper.value) ? " (matches)" : ""}`).join(". ");
+    const listed = papers
+      .slice()
+      .sort((left, right) => Number(right.name === "export certificate") - Number(left.name === "export certificate"))
+      .map((paper) => `${paperLabel(paper.name)}: ${paper.value}${paper.name !== "export certificate" ? (valuesMatch(item.field, certificate, paper.value) ? " (matches the certificate)" : " (does not match the certificate)") : ""}`)
+      .join(". ");
     const misread = papers.some((paper) => paper.implausible);
     const distinct = [...new Set(papers.map((paper) => paper.value))];
     const dateBatch = item.field === "rabies batch" && papers.some((paper) => batchLooksLikeDate(paper.value));
     const chipDiff = item.field === "microchip" ? Math.max(0, ...papers.filter((paper) => paper.name !== "export certificate" && !valuesMatch("microchip", certificate, paper.value)).map((paper) => digitDiffs(certificate, paper.value))) : 0;
-    const lead = item.severity === "problem" ? `${item.petLabel}:` : `${item.petLabel}: Check this by eye.`;
+    const agreeing = papers.filter((paper) => paper.name !== "export certificate" && paper.confidence === "high" && !valuesMatch(item.field, certificate, paper.value));
+    const twoHighAgree = agreeing.some((paper, index) => agreeing.slice(index + 1).some((other) => valuesMatch(item.field, paper.value, other.value)));
+    const sideMedium = papers.some((paper) => (paper.name === "passport" || paper.name === "CVS") && paper.confidence === "medium");
+    const severity = sideMedium ? "check" : twoHighAgree || item.severity === "problem" ? "problem" : item.severity;
+    const lead = severity === "problem" ? `${item.petLabel}:` : `${item.petLabel}: Check this by eye.`;
     const detail = dateBatch
       ? "The rabies batch was read as a date, not as the sticker code."
-      : chipDiff > 0 && chipDiff <= 2
-        ? `The handwriting reads ${digitWord(chipDiff)} differently.`
-        : `The ${item.field} is not the same on every paper.`;
+      : chipDiff > 0 && chipDiff <= 2 && papers.some((paper) => paper.name === "CVS" && !valuesMatch("microchip", certificate, paper.value))
+        ? `The CVS handwriting reads ${digitWord(chipDiff)} differently.`
+        : chipLengthNote(normalizeChip(certificate), normalizeChip(papers.find((paper) => paper.name !== "export certificate")?.value))
+          || `The ${item.field} is not the same on every paper.`;
     return {
       ...item,
+      severity,
       certificateValue: certificate,
       earlierValue: distinct.filter((value) => value !== certificate)[0] ?? null,
       earlierSource: papers.filter((paper) => paper.name !== "export certificate").map((paper) => paper.name).join(", "),
@@ -2285,7 +2401,7 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
 }
 
 function finish(findings: Finding[], pets: { label: string; microchip: string | null }[], docs: DocExtraction[] = []): CheckResult {
-  findings = applySeverityGate(relistPapers(groupFieldFindings(groupSuspectValues(findings)), docs), docs);
+  findings = dedupeFindings(applySeverityGate(relistPapers(groupFieldFindings(groupSuspectValues(findings)), docs), docs));
   const problems = findings.filter((item) => item.severity === "problem");
   const blockers = findings.filter((item) => item.severity === "unreadable" || item.severity === "missing" || item.severity === "check");
   let outcome: CheckResult["outcome"] = "all_good";

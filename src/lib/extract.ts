@@ -49,6 +49,11 @@ export function extractionFromPages(
     pets: mergePets(pages, documentId, role, filename),
     unreadablePages,
     notes: pages.map((page) => page.notes).filter((note): note is string => Boolean(note)),
+    chipSightings: pages.flatMap((page) => page.pets.flatMap((pet) => {
+      const digits = normalizeChip(pet.microchip);
+      if (!digits) return [];
+      return [{ value: pet.microchip!.trim(), page: page.pageNumber, pageId: page.pageId, confidence: page.fieldConfidence.microchip ?? "high" }];
+    })),
   };
 
   // Anexo C pages that arrived inside the export certificate upload stay available
@@ -110,7 +115,7 @@ function mergePets(pages: PageRead[], documentId: string, role: DocRole, filenam
       mappedPets.push(mapped);
     }
   }
-  return mergeAnimalPages(mappedPets, role === "other");
+  return mergeAnimalPages(mappedPets, role === "other", role);
 }
 
 function chipsCompatible(a: string, b: string): boolean {
@@ -123,7 +128,15 @@ function chipsCompatible(a: string, b: string): boolean {
   return levenshtein(a, b) <= 1;
 }
 
-export function mergeAnimalPages(pets: PetFields[], history = false): PetFields[] {
+export function declaresSeveralAnimals(pets: PetFields[]): boolean {
+  const names = [...new Set(pets.map((pet) => (pet.name.value ?? "").trim().toLowerCase()).filter(Boolean))];
+  if (names.length > 1) return true;
+  const fullChips = [...new Set(pets.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip && chip.length === 15)))];
+  if (fullChips.length < 2 || names.length === 1) return false;
+  return fullChips.every((chip) => pets.some((pet) => normalizeChip(pet.microchip.value) === chip && (pet.rabies.length > 0 || pet.otherVaccines.length > 0 || Boolean(pet.name.value))));
+}
+
+export function mergeAnimalPages(pets: PetFields[], history = false, role?: string): PetFields[] {
   const cleaned = pets.map((pet) => {
     const copy = clonePetFields(pet);
     copy.rabies = mergeVaccines(copy.rabies);
@@ -131,6 +144,17 @@ export function mergeAnimalPages(pets: PetFields[], history = false): PetFields[
     return copy;
   });
   if (cleaned.length <= 1) return cleaned;
+  const oneAnimalDocument = role === "export_certificate" || role === "passport" || role === "cvs" || role === "permit";
+  if (oneAnimalDocument && !declaresSeveralAnimals(cleaned)) {
+    const merged = clonePetFields(cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15) ?? cleaned[0]);
+    for (const extra of cleaned) {
+      if (extra === merged) continue;
+      absorbPet(merged, extra);
+    }
+    const full = cleaned.find((pet) => normalizeChip(pet.microchip.value)?.length === 15);
+    if (full) merged.microchip = full.microchip;
+    return [merged];
+  }
   const chips = cleaned.map((pet) => normalizeChip(pet.microchip.value)).filter((chip): chip is string => Boolean(chip));
   const unique = [...new Set(chips)];
   const hardConflict = unique.some((chip, index) => unique.slice(index + 1).some((other) => chip.length === 15 && other.length === 15 && chip !== other && levenshtein(chip, other) > 1));

@@ -623,8 +623,7 @@ test("a certificate batch one letter off stays check by eye when the passport si
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB13" })];
   documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB12", "passport", "medium");
   const result = compareShipment({ destination: "AE", documents });
-  assert.equal(result.findings.find((item) => item.field === "rabies batch")?.severity, "check");
-  assert.equal(result.findings.some((item) => item.severity === "problem"), false);
+  assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.severity === "check" && /Check this by eye/.test(item.messageEn)), true);
 });
 
 test("a low CVS parasite date is check by eye with the product and date", () => {
@@ -638,6 +637,38 @@ test("a low CVS parasite date is check by eye with the product and date", () => 
   assert.match(item?.paperValues?.map((paper) => paper.value).join(" ") ?? "", /10\/12\/2016/);
   assert.equal(item?.confirmValues?.includes("10/12/2016"), true);
   assert.equal((item?.confirmValues ?? []).some((value) => value.includes(";")), false);
+});
+
+test("a certificate with a short chip and a one-letter batch stays one pet and reports both problems", () => {
+  const documents = cleanSet();
+  const cert = documents.find((item) => item.role === "export_certificate")!;
+  const pageTwo = pet("export_certificate", { microchip: "90011122233344" });
+  pageTwo.microchip.page = 2;
+  pageTwo.microchip.pageId = "cert-2";
+  pageTwo.microchip.confidence = "high";
+  const pageThree = pet("export_certificate");
+  pageThree.microchip.page = 3;
+  pageThree.microchip.pageId = "cert-3";
+  pageThree.rabies = [rabies("export_certificate", { batch: "AB13" })];
+  pageThree.rabies[0].batch.page = 3;
+  pageThree.rabies[0].batch.pageId = "cert-3";
+  cert.pets = [pageTwo, pageThree];
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.pets.length, 1);
+  assert.equal(result.findings.some((item) => /does not show a (distemper|parvovirus|hepatitis|leptospirosis) vaccination/.test(item.messageEn)), false);
+  assert.ok(result.findings.some((item) => item.severity === "problem" && /two different microchips/i.test(item.messageEn) && /page 2/i.test(item.messageEn) && /page 3/i.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => item.severity === "problem" && /14 digits/.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem" && /AB13/.test(item.messageEn)));
+  assert.equal(result.findings.filter((item) => item.field === "microchip" && item.severity === "unreadable").length, 0);
+});
+
+test("a correct earlier date is not marked as a misread year", () => {
+  const documents = cleanSet();
+  const marked = markReadings(documents);
+  const passport = marked.find((item) => item.role === "passport")!;
+  assert.equal(passport.pets[0].rabies[0].dateGiven.confidence, "high");
+  assert.equal(passport.pets[0].otherVaccines[0].dateGiven.confidence, "high");
+  assert.equal(passport.pets[0].parasites[0].date.confidence, "high");
 });
 
 void (null as unknown as PageRead);

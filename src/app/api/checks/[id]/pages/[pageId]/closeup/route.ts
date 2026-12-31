@@ -3,6 +3,16 @@ import { displayTurn, locateRabiesRow, pickCloseupRegion } from "@/lib/closeup";
 import { renderCloseup } from "@/lib/pages";
 import { getCheck, getPageImage, listDocuments, listPages } from "@/lib/store";
 import type { PageRead } from "@/lib/types";
+import sharp from "sharp";
+
+async function nearlyBlank(jpeg: Buffer): Promise<boolean> {
+  const { data, info } = await sharp(jpeg).resize({ width: 40, height: 40, fit: "fill" }).raw().toBuffer({ resolveWithObject: true });
+  let dark = 0;
+  for (let index = 0; index < data.length; index += info.channels) {
+    if (data[index] < 245 || data[index + 1] < 245 || data[index + 2] < 245) dark++;
+  }
+  return dark < 8;
+}
 
 export const runtime = "nodejs";
 
@@ -34,7 +44,8 @@ export async function GET(
     region = pickCloseupRegion(read?.regions, field, null, role);
   }
   const turn = displayTurn(page?.read_rotation, read);
-  const shown = await renderCloseup(image, region, turn);
+  let shown = await renderCloseup(image, region, turn);
+  if (region && await nearlyBlank(shown)) shown = await renderCloseup(image, null, turn);
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });
