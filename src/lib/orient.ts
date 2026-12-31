@@ -4,50 +4,70 @@ import sharp from "sharp";
 
 export type Rotation = 0 | 90 | 180 | 270;
 
-let workerPromise: Promise<Worker> | null = null;
+const ORIENT_TIMEOUT_MS = 8_000;
+const ORIENT_MAX_EDGE = 1600;
 
-async function osdWorker(): Promise<Worker> {
-  if (!workerPromise) {
-    workerPromise = createWorker("osd", 1, {
-      legacyCore: true,
-      legacyLang: true,
-      cachePath: "/tmp/tesseract-cache",
-    });
-  }
-  return workerPromise;
+let orientChain: Promise<unknown> = Promise.resolve();
+
+function withOrientLock<T>(work: () => Promise<T>): Promise<T> {
+  const run = orientChain.then(work, work);
+  orientChain = run.then(() => undefined, () => undefined);
+  return run;
 }
 
-export async function closeOrientWorker(): Promise<void> {
-  if (!workerPromise) return;
-  const worker = await workerPromise;
-  workerPromise = null;
-  await worker.terminate();
+function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Orientation detection timed out.")), ms);
+    work.then((value) => {
+      clearTimeout(timer);
+      resolve(value);
+    }, (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+  });
 }
 
 export function usableTextLayer(textLayer: string | null | undefined): boolean {
   return (textLayer ?? "").replace(/[^A-Za-z]/g, "").length >= 40;
 }
 
-export async function detectRotation(jpeg: Buffer): Promise<{ rotateNeeded: Rotation; confidence: number }> {
+export async function reduceForOrient(jpeg: Buffer): Promise<Buffer> {
+  return sharp(jpeg)
+    .resize({ width: ORIENT_MAX_EDGE, height: ORIENT_MAX_EDGE, fit: "inside", withoutEnlargement: true })
+    .jpeg({ quality: 65 })
+    .toBuffer();
+}
+
+async function detectRotation(jpeg: Buffer): Promise<{ rotateNeeded: Rotation; confidence: number }> {
+  let worker: Worker | null = null;
   try {
-    const worker = await osdWorker();
-    const { data } = await worker.detect(jpeg);
+    const reduced = await reduceForOrient(jpeg);
+    worker = await createWorker("osd", 1, {
+      legacyCore: true,
+      legacyLang: true,
+      cachePath: "/tmp/tesseract-cache",
+    });
+    const { data } = await worker.detect(reduced);
     const degrees = data.orientation_degrees;
     const rotateNeeded: Rotation = degrees === 90 || degrees === 180 || degrees === 270 ? degrees : 0;
     return { rotateNeeded, confidence: Number(data.orientation_confidence ?? 0) };
-  } catch {
-    return { rotateNeeded: 0, confidence: 0 };
   } finally {
-    await closeOrientWorker();
+    if (worker) await worker.terminate().catch(() => undefined);
   }
 }
 
-export async function chooseRotation(jpeg: Buffer, textLayer?: string | null): Promise<Rotation> {
-  if (usableTextLayer(textLayer)) return 0;
-  const detected = await detectRotation(jpeg);
-  if (detected.rotateNeeded === 0) return 0;
-  if (detected.confidence < 2) return 0;
-  return detected.rotateNeeded;
+export async function chooseRotation(jpeg: Buffer, textLayer?: string | null): Promise<{ rotateNeeded: Rotation; note: string | null }> {
+  if (usableTextLayer(textLayer)) return { rotateNeeded: 0, note: null };
+  try {
+    const detected = await withOrientLock(() => withTimeout(detectRotation(jpeg), ORIENT_TIMEOUT_MS));
+    if (detected.rotateNeeded === 0) return { rotateNeeded: 0, note: null };
+    if (detected.confidence < 1.5) return { rotateNeeded: 0, note: "Orientation was not confident, so the page was left unrotated." };
+    return { rotateNeeded: detected.rotateNeeded, note: null };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Orientation detection failed.";
+    return { rotateNeeded: 0, note: `${message} The page was left unrotated.` };
+  }
 }
 
 export async function looksLikeSpread(jpeg: Buffer): Promise<boolean> {
@@ -57,8 +77,8 @@ export async function looksLikeSpread(jpeg: Buffer): Promise<boolean> {
   return width > 0 && height > 0 && width / height >= 1.25;
 }
 
-export async function makeUpright(jpeg: Buffer, textLayer?: string | null): Promise<{ jpeg: Buffer; rotateNeeded: Rotation; spread: boolean }> {
-  const rotateNeeded = await chooseRotation(jpeg, textLayer);
-  const upright = rotateNeeded ? await rotateJpeg(jpeg, rotateNeeded) : jpeg;
-  return { jpeg: upright, rotateNeeded, spread: await looksLikeSpread(upright) };
+export async function makeUpright(jpeg: Buffer, textLayer?: string | null): Promise<{ jpeg: Buffer; rotateNeeded: Rotation; spread: boolean; note: string | null }> {
+  const chosen = await chooseRotation(jpeg, textLayer);
+  const upright = chosen.rotateNeeded ? await rotateJpeg(jpeg, chosen.rotateNeeded) : jpeg;
+  return { jpeg: upright, rotateNeeded: chosen.rotateNeeded, spread: await looksLikeSpread(upright), note: chosen.note };
 }

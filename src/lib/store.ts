@@ -369,7 +369,9 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   if (!check) throw new Error("Check not found.");
   const deadline = Date.now() + READ_REQUEST_BUDGET_MS;
   await sql(
-    `update pages set read_status = 'pending', read_started_at = null
+    `update pages set read_status = 'pending', read_started_at = null,
+            error = case when read_status = 'orienting' then 'Orientation did not finish. The page was left for another try.' else error end,
+            read_error_type = case when read_status = 'orienting' then 'orient_interrupted' else read_error_type end
      where check_id = $1 and read_status in ('reading', 'orienting', 'second', 'third') and deferred_id is null`,
     [checkId],
   );
@@ -385,8 +387,13 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   const afterPoll = await loadReadPages(checkId);
   const active = afterPoll.filter((page) => ["orienting", "reading", "second", "third"].includes(page.read_status) && page.deferred_id).length;
   const starters = afterPoll.filter((page) => page.read_status === "pending" && (!onlyPageId || page.id === onlyPageId));
+  let orientedThisRequest = false;
   for (const page of starters.slice(0, Math.max(0, READ_PARALLEL - active))) {
     if (Date.now() > deadline) break;
+    if (!page.image_upright) {
+      if (orientedThisRequest) break;
+      orientedThisRequest = true;
+    }
     await startOne(page);
   }
 
@@ -473,17 +480,19 @@ async function startOne(page: ReadPage) {
     }
     const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
     if (!page.image_upright) {
+      await sql(`update pages set read_status = 'orienting', read_started_at = now(), read_error_type = null where id = $1`, [page.id]);
       const oriented = await makeUpright(jpeg, page.text_layer);
       await sql(
         `update pages set image_upright = $2, read_rotation = $3, spread = $4, read_status = 'pending', read_phase = 'first',
-                deferred_id = null, read_started_at = null, error = null
+                deferred_id = null, read_started_at = null, error = $5, read_error_type = $6, read_fallback = $7
          where id = $1`,
-        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread],
+        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread, oriented.note, oriented.note ? "orient_fallback" : null, oriented.note],
       );
       page.image_upright = oriented.jpeg;
       page.read_rotation = oriented.rotateNeeded;
       page.spread = oriented.spread;
       page.read_phase = "first";
+      if (Date.now() - started > 12_000) return;
     }
     await startFullRead(page, page.read_phase === "second" || page.read_phase === "third" ? page.read_phase : "first");
   } catch (error) {

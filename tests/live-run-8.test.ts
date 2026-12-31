@@ -182,6 +182,37 @@ test("generated pages at 0, 90, 180 and 270 end upright, and an upright page sta
   assert.ok(topLeft[0] > 140);
 });
 
+test("a reduced 2200 px page still reports the upright rotation", async () => {
+  const sharp = (await import("sharp")).default;
+  const { makeUpright } = await import("../src/lib/orient");
+  const svg = `<svg width="2200" height="2800" xmlns="http://www.w3.org/2000/svg">
+    <rect width="2200" height="2800" fill="white"/>
+    <rect x="0" y="0" width="2200" height="40" fill="rgb(200,20,20)"/>
+    <text x="80" y="160" font-size="64" font-family="DejaVu Sans, sans-serif" fill="black">EXPORT HEALTH CERTIFICATE</text>
+    <text x="80" y="250" font-size="44" font-family="DejaVu Sans, sans-serif" fill="black">Animal name Nala breed Labrador retriever colour black</text>
+    <text x="80" y="330" font-size="44" font-family="DejaVu Sans, sans-serif" fill="black">Rabies vaccine given on the first of December</text>
+  </svg>`;
+  const upright = await sharp(Buffer.from(svg)).jpeg({ quality: 85 }).toBuffer();
+  const started = Date.now();
+  const stayed = await makeUpright(upright, "");
+  assert.equal(stayed.rotateNeeded, 0);
+  const sideways = await sharp(upright).rotate(90).jpeg().toBuffer();
+  const fixed = await makeUpright(sideways, "");
+  assert.equal(fixed.rotateNeeded, 270);
+  assert.ok(Date.now() - started < 20_000);
+});
+
+test("unread pages are listed once per document", () => {
+  const documents = cleanSet();
+  const result = compareShipment({
+    destination: "AE",
+    documents,
+    uploaded: [{ role: "passport", read: false, filename: "passport.pdf", unreadPages: [1, 2] }],
+  });
+  const unread = result.findings.filter((item) => /still needs to be read|could not be read/.test(item.messageEn) && /passport/i.test(item.messageEn));
+  assert.equal(unread.length, 1);
+});
+
 test("leptospirosis rows with slightly different labels merge", () => {
   const extraction = extractionFromPages("cert", "export_certificate", "cert.jpg", [page({
     documentId: "cert",
