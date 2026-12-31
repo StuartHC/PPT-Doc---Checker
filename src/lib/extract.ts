@@ -171,9 +171,9 @@ function mapPet(pet: PagePet, page: PageRead, documentId: string, role: DocRole,
     sex: stamp(pet.sex, "sex"),
     dateOfBirth: stampDate(pet.dateOfBirth, "dateOfBirth", page, documentId, role, filename),
     colour: stamp(pet.colour, "colour"),
-    rabies: pet.rabies.map((row) => mapVaccine(row, page, documentId, role, filename)),
-    otherVaccines: pet.otherVaccines.map((row) => mapVaccine(row, page, documentId, role, filename)),
-    parasites: pet.parasites.map((row) => mapParasite(row, page, documentId, role, filename)),
+    rabies: mergeVaccines(pet.rabies.map((row) => mapVaccine(row, page, documentId, role, filename))),
+    otherVaccines: mergeVaccines(pet.otherVaccines.map((row) => mapVaccine(row, page, documentId, role, filename))),
+    parasites: mergeParasites(pet.parasites.map((row) => mapParasite(row, page, documentId, role, filename))),
   };
 }
 
@@ -220,18 +220,19 @@ function mapVaccine(row: PageVaccine, page: PageRead, documentId: string, role: 
     disease: row.disease,
     table: row.table ?? "rabies",
     row: row.row,
-    dateGiven: stamp(row.dateGiven, "dateGiven", true),
-    validUntil: stamp(row.validUntil, "validUntil", true),
-    vaccineName: stamp(row.vaccineName, "vaccineName"),
-    manufacturer: stamp(row.manufacturer, "manufacturer"),
-    batch: (() => {
-      const stamped = stamp(row.batch, "batch");
-      const reads = row.readings?.batch ?? [];
-      stamped.agreed = reads.length >= 2 && reads.every((value) => value.replace(/\s+/g, "").toUpperCase() === reads[0].replace(/\s+/g, "").toUpperCase());
-      stamped.reads = reads;
-      return stamped;
-    })(),
+    dateGiven: withAgreement(stamp(row.dateGiven, "dateGiven", true), row.readings?.dateGiven),
+    validUntil: withAgreement(stamp(row.validUntil, "validUntil", true), row.readings?.validUntil),
+    vaccineName: withAgreement(stamp(row.vaccineName, "vaccineName"), row.readings?.vaccineName),
+    manufacturer: withAgreement(stamp(row.manufacturer, "manufacturer"), row.readings?.manufacturer),
+    batch: withAgreement(stamp(row.batch, "batch"), row.readings?.batch),
   };
+}
+
+function withAgreement(stamped: Seen, reads: string[] | undefined): Seen {
+  const values = reads ?? [];
+  stamped.reads = values;
+  stamped.agreed = values.length >= 2 && values.every((value) => value.replace(/\s+/g, "").toUpperCase() === values[0].replace(/\s+/g, "").toUpperCase());
+  return stamped;
 }
 
 function mapParasite(row: PageParasite, page: PageRead, documentId: string, role: DocRole, filename: string): ParasiteRow {
@@ -256,9 +257,50 @@ function absorbPet(target: PetFields, extra: PetFields) {
   for (const key of ["name", "microchip", "species", "breed", "sex", "dateOfBirth", "colour"] as const) {
     target[key] = better(target[key], extra[key]);
   }
-  target.rabies.push(...extra.rabies);
-  target.otherVaccines.push(...extra.otherVaccines);
+  target.rabies = mergeVaccines([...target.rabies, ...extra.rabies]);
+  target.otherVaccines = mergeVaccines([...target.otherVaccines, ...extra.otherVaccines]);
   target.parasites = mergeParasites([...target.parasites, ...extra.parasites]);
+}
+
+function diseaseGroup(value: string | null | undefined): string {
+  const text = (value ?? "").toLowerCase();
+  if (text.includes("lepto")) return "leptospirosis";
+  if (text.includes("parvo")) return "parvovirus";
+  if (text.includes("distemper") || text.includes("moquillo")) return "distemper";
+  if (text.includes("hepat")) return "hepatitis";
+  if (text.includes("rabies") || text.includes("rabia")) return "rabies";
+  return text;
+}
+
+function vaccineScore(row: VaccineRow): number {
+  return [row.dateGiven, row.validUntil, row.vaccineName, row.manufacturer, row.batch].filter((item) => item.value).length
+    + (row.batch.confidence === "high" || row.vaccineName.confidence === "high" ? 1 : 0);
+}
+
+export function mergeVaccines(rows: VaccineRow[]): VaccineRow[] {
+  const out: VaccineRow[] = [];
+  for (const row of rows) {
+    const date = parseDate(row.dateGiven.value) ?? row.dateGiven.value ?? "";
+    const existing = out.find((item) => diseaseGroup(item.disease) === diseaseGroup(row.disease) && (parseDate(item.dateGiven.value) ?? item.dateGiven.value ?? "") === date && date);
+    if (!existing) {
+      out.push(row);
+      continue;
+    }
+    const fuller = vaccineScore(row) > vaccineScore(existing) ? row : existing;
+    const weaker = fuller === row ? existing : row;
+    const merged: VaccineRow = {
+      ...fuller,
+      vaccineName: fuller.vaccineName.value ? fuller.vaccineName : weaker.vaccineName,
+      manufacturer: fuller.manufacturer.value ? fuller.manufacturer : weaker.manufacturer,
+      batch: fuller.batch.value ? fuller.batch : weaker.batch,
+      validUntil: fuller.validUntil.value ? fuller.validUntil : weaker.validUntil,
+    };
+    if (weaker.vaccineName.value && fuller.vaccineName.value && weaker.vaccineName.value !== fuller.vaccineName.value) {
+      merged.vaccineName = { ...merged.vaccineName, reads: [...new Set([...(merged.vaccineName.reads ?? [fuller.vaccineName.value]), weaker.vaccineName.value])] };
+    }
+    out[out.indexOf(existing)] = merged;
+  }
+  return out;
 }
 
 function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
@@ -267,15 +309,28 @@ function mergeParasites(rows: ParasiteRow[]): ParasiteRow[] {
     const date = parseDate(row.date.value) ?? row.date.value ?? "";
     const existing = out.find((item) => item.kind === row.kind && (parseDate(item.date.value) ?? item.date.value ?? "") === date);
     if (!existing) {
-      out.push(row);
+      out.push({ ...row });
       continue;
     }
-    if (!existing.product.value && row.product.value) existing.product = row.product;
-    else if (row.product.value && existing.product.value && row.product.value !== existing.product.value) {
-      existing.product = { ...existing.product, reads: [...new Set([...(existing.product.reads ?? [existing.product.value]), row.product.value])] };
+    if (row.product.value && existing.product.value && foldProduct(row.product.value) !== foldProduct(existing.product.value)) {
+      const joined = `${existing.product.value} / ${row.product.value}`;
+      existing.product = {
+        ...existing.product,
+        value: joined,
+        confidence: existing.product.confidence === "high" || row.product.confidence === "high" ? "high" : existing.product.confidence,
+        reads: [...new Set([...(existing.product.reads ?? [existing.product.value]), row.product.value])],
+      };
+    } else if (!existing.product.value && row.product.value) {
+      existing.product = row.product;
     }
+    if (!existing.date.value && row.date.value) existing.date = row.date;
+    if (!existing.manufacturer.value && row.manufacturer.value) existing.manufacturer = row.manufacturer;
   }
   return out;
+}
+
+function foldProduct(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, "");
 }
 
 function better(a: Seen, b: Seen): Seen {

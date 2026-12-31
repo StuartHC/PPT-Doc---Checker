@@ -260,6 +260,20 @@ details.review-box summary {
   max-height: 280px;
   object-fit: contain;
 }
+.zoom {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 32, 48, 0.72);
+  overflow: auto;
+  padding: 16px;
+  z-index: 20;
+}
+.zoom .page-img {
+  width: auto;
+  max-width: none;
+  min-width: 100%;
+  max-height: none;
+}
 @media (min-width: 800px) {
   .closeups { grid-template-columns: 1fr 1fr; }
 }

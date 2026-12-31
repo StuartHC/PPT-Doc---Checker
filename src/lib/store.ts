@@ -4,8 +4,9 @@ import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
 import { CHECK_READER_CALL_LIMIT, MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
-import { countUploadPages, renderUploadPage, rotateJpeg, splitSpread } from "./pages";
-import { fallbackAfterTimeout, pollDeferredRead, pollOrientRead, readerModel, startDeferredRead, startOrientRead, usableRead } from "./reader";
+import { countUploadPages, renderUploadPage, splitSpread } from "./pages";
+import { fallbackAfterTimeout, pollDeferredRead, readerModel, startDeferredRead, usableRead } from "./reader";
+import { makeUpright } from "./orient";
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
@@ -56,6 +57,7 @@ export interface PageRow {
   read_duration_ms: number | null;
   read_http_status: number | null;
   read_error_type: string | null;
+  spread?: boolean;
 }
 
 const ROLES: DocRole[] = ["passport", "cvs", "awb", "permit", "other", "export_certificate", "anexo_c"];
@@ -122,7 +124,7 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
             read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
-            read_rotation, first_json, second_json, third_json
+            read_rotation, first_json, second_json, third_json, spread
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -471,15 +473,17 @@ async function startOne(page: ReadPage) {
     }
     const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
     if (!page.image_upright) {
-      const job = await startOrientRead(jpeg);
-      await bumpCalls(page, 1);
+      const oriented = await makeUpright(jpeg, page.text_layer);
       await sql(
-        `update pages set read_status = 'orienting', read_phase = 'orient', deferred_id = $2, read_started_at = now(), read_started_ms = $3,
-                read_model = $4, read_http_status = $5, read_attempt = read_attempt + 1, error = null
+        `update pages set image_upright = $2, read_rotation = $3, spread = $4, read_status = 'pending', read_phase = 'first',
+                deferred_id = null, read_started_at = null, error = null
          where id = $1`,
-        [page.id, job.requestId, Date.now(), readerModel(), job.httpStatus],
+        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread],
       );
-      return;
+      page.image_upright = oriented.jpeg;
+      page.read_rotation = oriented.rotateNeeded;
+      page.spread = oriented.spread;
+      page.read_phase = "first";
     }
     await startFullRead(page, page.read_phase === "second" || page.read_phase === "third" ? page.read_phase : "first");
   } catch (error) {
@@ -559,14 +563,12 @@ async function pollOne(page: ReadPage) {
   const started = page.read_started_ms ?? Date.now();
   try {
     if (page.read_status === "orienting") {
-      const oriented = await pollOrientRead(page.deferred_id);
-      if (!oriented.ready) return;
       const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
-      const upright = oriented.orient.rotateNeeded ? await rotateJpeg(jpeg, oriented.orient.rotateNeeded) : jpeg;
+      const oriented = await makeUpright(jpeg, page.text_layer);
       await sql(
         `update pages set image_upright = $2, read_rotation = $3, spread = $4, read_status = 'pending', read_phase = 'first',
                 deferred_id = null, read_started_at = null where id = $1`,
-        [page.id, upright, oriented.orient.rotateNeeded, oriented.orient.spread],
+        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread],
       );
       return;
     }
