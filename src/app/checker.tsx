@@ -731,7 +731,7 @@ function ResultView(props: {
   );
 }
 
-function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: string; copy: ReturnType<typeof t>; lang: Lang }) {
+function EyeCheck({ item, checkId, copy, lang, picturesOnly = false }: { item: Finding; checkId: string; copy: ReturnType<typeof t>; lang: Lang; picturesOnly?: boolean }) {
   const [typed, setTyped] = useState("");
   const [big, setBig] = useState<string | null>(null);
   const choices = [...new Set((item.confirmValues?.length ? item.confirmValues : [item.certificateValue, ...(item.paperValues ?? []).flatMap((paper) => paper.value.split(";")), ...(item.earlierValue ?? "").split(";")]).map((value) => value?.trim()).filter((value): value is string => Boolean(value)))];
@@ -763,14 +763,14 @@ function EyeCheck({ item, checkId, copy, lang }: { item: Finding; checkId: strin
           <span>{sourceLabel(picture.label, lang)}</span>
         </button>
       ))}
-      <div>
+      {!picturesOnly && <div>
         <p className="small">{copy.confirmEye}</p>
         {choices.map((value) => (
           <button key={value} className="ghost" type="button" onClick={() => confirm(value, value === item.certificateValue ? "left" : "right")}>{value}</button>
         ))}
         <input value={typed} onChange={(event) => setTyped(event.target.value)} placeholder={copy.typeValue} />
         <button className="ghost" type="button" onClick={() => typed.trim() && confirm(typed.trim(), "right")}>{copy.confirmEye}</button>
-      </div>
+      </div>}
       {big && (
         <div className="zoom" onClick={() => setBig(null)}>
           <img className="page-img" src={big} alt="" />
@@ -808,8 +808,8 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
                 )}
               </div>
               <div className="muted small">{renderMessage(lang === "es" ? item.messageEs : item.messageEn)}</div>
-              {item.severity === "check" && (item.pageId || item.earlierPageId || item.pictures?.length) && (
-                <EyeCheck item={item} checkId={checkId} copy={copy} lang={lang} />
+              {(item.severity === "check" || item.severity === "problem") && (item.pageId || item.earlierPageId || item.pictures?.length) && (
+                <EyeCheck item={item} checkId={checkId} copy={copy} lang={lang} picturesOnly={item.severity === "problem"} />
               )}
             </>
           ) : (
@@ -824,7 +824,7 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
 
 type Reading = { path: string; label: string; value: string; pageId?: string; confidence?: string; ambiguous?: string[] };
 
-function readingsFor(doc: DocumentInfo, lang: Lang, documents: DocumentInfo[] = []): Reading[] {
+function readingsFor(doc: DocumentInfo, lang: Lang, documents: DocumentInfo[] = [], pages: PageInfo[] = []): Reading[] {
   const marked = markReadings(documents.map((item) => item.extraction_json).filter((item): item is DocExtraction => Boolean(item)));
   const extraction = marked.find((item) => item.documentId === doc.extraction_json?.documentId) ?? doc.extraction_json;
   if (!extraction) return [];
@@ -845,6 +845,10 @@ function readingsFor(doc: DocumentInfo, lang: Lang, documents: DocumentInfo[] = 
   extraction.pets.forEach((pet, index) => {
     const prefix = extraction.pets.length > 1 ? `${lang === "es" ? "Animal" : "Pet"} ${index + 1} ` : "";
     add(`pets.${index}.microchip`, `${prefix}${fieldLabel("microchip", lang)}`, pet.microchip);
+    for (const sighting of extraction.chipSightings ?? []) {
+      if (sighting.pageId && sighting.pageId === pet.microchip.pageId && sighting.value === pet.microchip.value) continue;
+      add(`pets.${index}.microchip.page.${sighting.page ?? sighting.pageId}`, `${prefix}${fieldLabel("microchip", lang)} · ${lang === "es" ? "página" : "page"} ${sighting.page ?? ""}`.trim(), { value: sighting.value, pageId: sighting.pageId, confidence: sighting.confidence });
+    }
     add(`pets.${index}.species`, `${prefix}${fieldLabel("species", lang)}`, pet.species);
     add(`pets.${index}.breed`, `${prefix}${fieldLabel("breed", lang)}`, pet.breed);
     add(`pets.${index}.sex`, `${prefix}${fieldLabel("sex", lang)}`, pet.sex);
@@ -880,6 +884,12 @@ function readingsFor(doc: DocumentInfo, lang: Lang, documents: DocumentInfo[] = 
       add(`pets.${index}.parasites.${parasiteIndex}.date`, `${prefix}${row.kind} date`, row.date.implausible ? { ...row.date, confidence: "low" } : row.date);
     });
   });
+  for (const page of pages.filter((item) => item.document_id === doc.id)) {
+    const chip = page.extraction_json?.pets?.map((pet) => pet.microchip).find((value) => value);
+    if (!chip) continue;
+    if (rows.some((row) => row.pageId === page.id && row.path.includes("microchip") && row.value === chip)) continue;
+    rows.push({ path: `page.${page.page_number}.microchip`, label: `${fieldLabel("microchip", lang)} · ${lang === "es" ? "página" : "page"} ${page.page_number}`, value: chip, pageId: page.id, confidence: "high" });
+  }
   return rows.filter((row) => row.value || row.path.includes("microchip") || row.path.includes("batch"));
 }
 
@@ -897,7 +907,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
   const selected = readable.find((doc) => doc.id === documentId) ?? readable[0];
   const pages = detail.pages.filter((item) => item.document_id === selected?.id);
   const [pageId, setPageId] = useState(pages[0]?.id ?? "");
-  const readings = selected ? readingsFor(selected, lang, detail.documents).filter((reading) => !pageId || !reading.pageId || reading.pageId === pageId) : [];
+  const readings = selected ? readingsFor(selected, lang, detail.documents, detail.pages).filter((reading) => !pageId || !reading.pageId || reading.pageId === pageId) : [];
   const [fieldPath, setFieldPath] = useState(readings[0]?.path ?? "pets.0.microchip");
   const [value, setValue] = useState(readings[0]?.value ?? "");
 
@@ -907,7 +917,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
     const targetId = focus.documentId && readable.some((doc) => doc.id === focus.documentId) ? focus.documentId : exportDoc?.id;
     if (!targetId) return;
     const doc = readable.find((item) => item.id === targetId);
-    const nextReadings = doc ? readingsFor(doc, lang, detail.documents) : [];
+    const nextReadings = doc ? readingsFor(doc, lang, detail.documents, detail.pages) : [];
     const mapped = correctionPath(focus);
     const path = mapped && nextReadings.some((reading) => reading.path === mapped)
       ? mapped
@@ -927,7 +937,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
   function chooseDocument(id: string) {
     const doc = readable.find((item) => item.id === id);
     const nextPages = detail.pages.filter((item) => item.document_id === id);
-    const nextReadings = doc ? readingsFor(doc, lang, detail.documents) : [];
+    const nextReadings = doc ? readingsFor(doc, lang, detail.documents, detail.pages) : [];
     setDocumentId(id);
     setPageId(nextPages[0]?.id ?? "");
     setFieldPath(nextReadings[0]?.path ?? "pets.0.microchip");
@@ -991,7 +1001,7 @@ function ReviewPanel({ detail, copy, lang, open, focus, onToggle, onSaved }: {
           <select value={pageId} onChange={(event) => {
             const nextPage = event.target.value;
             setPageId(nextPage);
-            const nextReadings = selected ? readingsFor(selected, lang, detail.documents).filter((reading) => !reading.pageId || reading.pageId === nextPage) : [];
+            const nextReadings = selected ? readingsFor(selected, lang, detail.documents, detail.pages).filter((reading) => !reading.pageId || reading.pageId === nextPage) : [];
             setFieldPath(nextReadings[0]?.path ?? fieldPath);
             setValue(nextReadings[0]?.value ?? "");
           }}>

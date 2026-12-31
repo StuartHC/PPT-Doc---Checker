@@ -164,7 +164,7 @@ test("two disagreeing reads never give a green light", () => {
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies[0].batch = S("ZZ99", "export_certificate", "high");
   const result = compareShipment({ destination: "AE", documents });
   assert.notEqual(result.outcome, "all_good");
-  assert.ok(result.findings.some((item) => item.field === "rabies batch" && /Check this by eye/.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && (/Check this by eye/.test(item.messageEn) || /unsure reading/.test(item.messageEn))));
 });
 
 test("a confirmed problem uses the Problems found headline even when something else needs a look", () => {

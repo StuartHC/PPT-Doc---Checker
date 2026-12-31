@@ -404,6 +404,9 @@ function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtractio
       certificateValue: distinct[0].value,
       earlierValue: distinct[1].value,
       earlierSource: "export certificate",
+      leftLabel: `Certificate page ${sightings[0]?.page ?? ""}`.trim(),
+      rightLabel: `Certificate page ${sightings.find((item) => item.page !== sightings[0]?.page)?.page ?? ""}`.trim(),
+      paperValues: sightings.map((item) => ({ paper: `Certificate page ${item.page ?? "?"}`.trim(), value: item.value })),
       messageEn: `The certificate shows two different microchips: ${listed}.`,
       messageEs: `El certificado muestra dos microchips distintos: ${listed}.`,
       pageId: sightings[0]?.pageId,
@@ -423,7 +426,7 @@ function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtractio
       severity: confirmed ? "problem" : "check",
       field: "microchip format",
       certificateValue: sighting.value,
-      messageEn: `Microchip has ${digits.length} digits, it should have 15.`,
+      messageEn: `Microchip on certificate page ${sighting.page ?? "?"} has ${digits.length} digits, it should have 15.`,
       messageEs: `El microchip tiene ${digits.length} dígitos y debe tener 15.`,
       pageId: sighting.pageId,
       pictures: sighting.pageId ? [{ pageId: sighting.pageId, label: `export certificate page ${sighting.page ?? ""}`.trim(), field: "microchip" }] : undefined,
@@ -449,8 +452,10 @@ function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtractio
         const batch = currentRabies(doc!.pets).row?.batch.value;
         if (!batch) return "";
         const label = doc!.role === "cvs" ? "CVS" : doc!.role === "permit" ? "Import permit" : "Passport";
-        const matches = normalizeBatch(batch) === normalizeBatch(left.batch.value) || normalizeBatch(batch) === normalizeBatch(right.batch.value);
-        return `${label}: ${batch}${matches && normalizeBatch(batch) !== normalizeBatch(left.batch.value) ? " (does not match the certificate)" : matches ? " (matches the certificate)" : " (does not match the certificate)"}`;
+        const unsure = currentRabies(doc!.pets).row?.batch.confidence !== "high";
+        const rabiesBatch = left.disease && /rabies|rabia/i.test(left.disease) ? left.batch.value : right.batch.value;
+        if (unsure) return `${label}: ${batch} (unsure reading)`;
+        return `${label}: ${batch}${normalizeBatch(batch) === normalizeBatch(rabiesBatch) ? " (matches the certificate)" : " (does not match the certificate)"}`;
       }).filter(Boolean).join(". ")}.`,
         messageEs: `El certificado muestra el mismo producto en la misma fecha con dos lotes distintos: ${left.batch.value} y ${right.batch.value}.`,
         pageId: left.batch.pageId,
@@ -460,6 +465,24 @@ function noteCertificateConsistency(findings: Finding[], exportDoc: DocExtractio
       return;
     }
   }
+}
+
+function foldFieldProblems(findings: Finding[]): Finding[] {
+  const problems = findings.filter((item) => item.severity === "problem");
+  return findings.filter((item) => {
+    if (item.severity === "problem") return true;
+    return !problems.some((problem) => problem.field === item.field && (problem.petLabel === item.petLabel || !problem.petLabel || !item.petLabel));
+  }).flatMap((item, index, kept) => {
+    if (item.severity !== "problem") return [item];
+    const same = kept.filter((other) => other.severity === "problem" && other.field === item.field);
+    const preferred = same.find((other) => /Passport:|CVS:|Import permit:/.test(other.messageEn)) ?? same[0];
+    if (preferred !== item) return [];
+    const extras = findings.filter((other) => other !== item && other.field === item.field);
+    const pictures = [...(item.pictures ?? pictureList(item)), ...extras.flatMap((other) => other.pictures ?? pictureList(other))].filter((picture, pictureIndex, all) => all.findIndex((other) => other.pageId === picture.pageId && other.label === picture.label) === pictureIndex);
+    const extraText = extras.filter((other) => other.severity === "problem" || /does not match the certificate|unsure reading/.test(other.messageEn)).map((other) => other.messageEn).filter((text) => !item.messageEn.includes(text)).join(" ");
+    const earlierSource = extras.map((other) => other.earlierSource).find((source) => source && /passport|CVS|permit/i.test(source)) ?? item.earlierSource;
+    return [{ ...item, pictures, earlierSource, messageEn: extraText ? sentence(`${item.messageEn} ${extraText}`) : item.messageEn }];
+  });
 }
 
 function dedupeFindings(findings: Finding[]): Finding[] {
@@ -2299,7 +2322,7 @@ function pictureList(item: Finding): { pageId: string; label: string; field: str
 }
 
 function withPictures(item: Finding): Finding {
-  if (item.severity !== "check") return item;
+  if (item.severity !== "check" && item.severity !== "problem") return item;
   return { ...item, pictures: item.pictures ?? pictureList(item) };
 }
 
@@ -2334,7 +2357,7 @@ function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[
     const printedSupport = involved.some((seenValue) => seenValue.value !== item.certificateValue && !seenValue.handwritten && seenValue.documentRole !== "cvs" && seenValue.confidence === "high" && seenValue.agreed !== false && !seenValue.implausible);
     const certificate = involved.find((seenValue) => seenValue.documentRole === "export_certificate" && seenValue.value === item.certificateValue);
     const certificateOk = !certificate || !certificate.implausible;
-    const internal = /certificate shows two different|Microchip has \d+ digits|same vaccine/i.test(item.messageEn);
+    const internal = /certificate shows two different|has \d+ digits|same vaccine/i.test(item.messageEn);
     if (internal || (printedSupport && certificateOk)) return item;
     const messageEn = /check this by eye/i.test(item.messageEn) ? item.messageEn : item.messageEn.replace(/^([^:]+:\s*)?/, (lead) => `${lead}Check this by eye. `);
     return { ...item, severity: "check" as const, messageEn: sentence(messageEn), pictures: item.pictures ?? pictureList({ ...item, severity: "check" }) };
@@ -2364,7 +2387,7 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
     const listed = papers
       .slice()
       .sort((left, right) => Number(right.name === "export certificate") - Number(left.name === "export certificate"))
-      .map((paper) => `${paperLabel(paper.name)}: ${paper.value}${paper.name !== "export certificate" ? (valuesMatch(item.field, certificate, paper.value) ? " (matches the certificate)" : " (does not match the certificate)") : ""}`)
+      .map((paper) => `${paperLabel(paper.name)}: ${paper.value}${paper.name === "export certificate" ? "" : paper.confidence !== "high" ? " (unsure reading)" : valuesMatch(item.field, certificate, paper.value) ? " (matches the certificate)" : " (does not match the certificate)"}`)
       .join(". ");
     const misread = papers.some((paper) => paper.implausible);
     const distinct = [...new Set(papers.map((paper) => paper.value))];
@@ -2379,7 +2402,7 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
       ? "The rabies batch was read as a date, not as the sticker code."
       : chipDiff > 0 && chipDiff <= 2 && papers.some((paper) => paper.name === "CVS" && !valuesMatch("microchip", certificate, paper.value))
         ? `The CVS handwriting reads ${digitWord(chipDiff)} differently.`
-        : chipLengthNote(normalizeChip(certificate), normalizeChip(papers.find((paper) => paper.name !== "export certificate")?.value))
+        : (item.field === "microchip" ? chipLengthNote(normalizeChip(certificate), normalizeChip(papers.find((paper) => paper.name !== "export certificate")?.value)) : "")
           || `The ${item.field} is not the same on every paper.`;
     return {
       ...item,
@@ -2401,7 +2424,7 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
 }
 
 function finish(findings: Finding[], pets: { label: string; microchip: string | null }[], docs: DocExtraction[] = []): CheckResult {
-  findings = dedupeFindings(applySeverityGate(relistPapers(groupFieldFindings(groupSuspectValues(findings)), docs), docs));
+  findings = foldFieldProblems(dedupeFindings(applySeverityGate(relistPapers(groupFieldFindings(groupSuspectValues(findings)), docs), docs))).map((item) => item.severity === "problem" ? { ...item, pictures: item.pictures?.length ? item.pictures : pictureList(item) } : item);
   const problems = findings.filter((item) => item.severity === "problem");
   const blockers = findings.filter((item) => item.severity === "unreadable" || item.severity === "missing" || item.severity === "check");
   let outcome: CheckResult["outcome"] = "all_good";

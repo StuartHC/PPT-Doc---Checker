@@ -37,7 +37,7 @@ export async function GET(
   const role = documents.find((item) => item.id === page?.document_id)?.role ?? null;
   let region = pickCloseupRegion(read?.regions, field, date, role);
   const rabiesRows = read?.pets?.flatMap((pet) => pet.rabies).filter((row) => row.dateGiven) ?? [];
-  if (!region && date && /valid until/i.test(field)) {
+  if (!region && date && /rabies date|valid until/i.test(field)) {
     region = await locateRabiesRow(image, date, role);
   }
   if (!region && rabiesRows.length <= 1) {
@@ -45,7 +45,7 @@ export async function GET(
   }
   const turn = displayTurn(page?.read_rotation, read);
   let shown = await renderCloseup(image, region, turn);
-  if (region && await nearlyBlank(shown)) shown = await renderCloseup(image, null, turn);
+  if (!region || await nearlyBlank(shown)) shown = await renderCloseup(image, null, turn);
   return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });

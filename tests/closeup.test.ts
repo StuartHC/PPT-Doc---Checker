@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { displayTurn, pickCloseupRegion } from "../src/lib/closeup";
+import { cropWindow } from "../src/lib/pages";
 
 test("a close-up uses the field box and ignores a neighbouring parasite line", () => {
   const regions = [
@@ -47,6 +48,23 @@ test("a stored page crop finds the compared vaccination date", async () => {
   assert.ok(row, "the newer rabies date was not found");
   assert.ok(row!.y > 0.38 && row!.y < 0.48, `crop landed at ${row!.y}`);
   assert.ok(row!.x + row!.w > 0.4, "crop missed the valid-until cell");
+});
+
+test("a close-up crop always fully contains the field box", () => {
+  const boxes = [
+    { x: 0.01, y: 0.92, w: 0.2, h: 0.05 },
+    { x: 0.82, y: 0.02, w: 0.16, h: 0.04 },
+    { x: 0.4, y: 0.4, w: 0.12, h: 0.03 },
+    { x: 0.0, y: 0.0, w: 0.3, h: 0.08 },
+    { x: 0.7, y: 0.88, w: 0.28, h: 0.1 },
+  ];
+  for (const box of boxes) {
+    const crop = cropWindow(box);
+    assert.ok(crop.x <= box.x + 1e-9, `crop starts after the box at ${box.x}`);
+    assert.ok(crop.y <= box.y + 1e-9, `crop starts below the box at ${box.y}`);
+    assert.ok(crop.x + crop.w >= box.x + box.w - 1e-9, "crop cuts the right edge of the field");
+    assert.ok(crop.y + crop.h >= box.y + box.h - 1e-9, "crop cuts the bottom edge of the field");
+  }
 });
 
 test("display turn follows the stored page rotation", () => {

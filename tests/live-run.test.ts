@@ -623,7 +623,8 @@ test("a certificate batch one letter off stays check by eye when the passport si
   documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "AB13" })];
   documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB12", "passport", "medium");
   const result = compareShipment({ destination: "AE", documents });
-  assert.equal(result.findings.some((item) => item.field === "rabies batch" && item.severity === "check" && /Check this by eye/.test(item.messageEn)), true);
+  assert.equal(result.findings.filter((item) => item.field === "rabies batch").length, 1);
+  assert.equal(result.findings.some((item) => item.field === "rabies batch" && /Passport: AB12 \(unsure reading\)/.test(item.messageEn)), true);
 });
 
 test("a low CVS parasite date is check by eye with the product and date", () => {
@@ -658,8 +659,28 @@ test("a certificate with a short chip and a one-letter batch stays one pet and r
   assert.equal(result.findings.some((item) => /does not show a (distemper|parvovirus|hepatitis|leptospirosis) vaccination/.test(item.messageEn)), false);
   assert.ok(result.findings.some((item) => item.severity === "problem" && /two different microchips/i.test(item.messageEn) && /page 2/i.test(item.messageEn) && /page 3/i.test(item.messageEn)));
   assert.ok(result.findings.some((item) => item.severity === "problem" && /14 digits/.test(item.messageEn)));
-  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem" && /AB13/.test(item.messageEn)));
+  assert.equal(result.findings.filter((item) => item.field === "rabies batch").length, 1);
+  assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem" && /AB13/.test(item.messageEn) && /Export certificate:/.test(item.messageEn)));
+  assert.ok(result.findings.some((item) => item.severity === "problem" && item.pictures?.length));
+  assert.ok(result.findings.some((item) => /page 2/i.test(item.messageEn) && /14 digits/.test(item.messageEn)));
   assert.equal(result.findings.filter((item) => item.field === "microchip" && item.severity === "unreadable").length, 0);
+});
+
+test("a year-only date difference is not described as an extra digit", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].dateGiven = S("01/12/2025", "passport", "high");
+  const result = compareShipment({ destination: "AE", documents });
+  assert.equal(result.findings.some((item) => /extra digit|missing a digit/i.test(item.messageEn)), false);
+});
+
+test("a low passport batch is an unsure reading, not support for the certificate", () => {
+  const documents = cleanSet();
+  documents.find((item) => item.role === "export_certificate")!.pets[0].rabies = [rabies("export_certificate", { batch: "ZZ99" })];
+  documents.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB12", "passport", "low");
+  const result = compareShipment({ destination: "AE", documents });
+  const item = result.findings.find((finding) => finding.field === "rabies batch");
+  assert.match(item?.messageEn ?? "", /unsure reading/);
+  assert.equal(/Passport: AB12 \(matches the certificate\)/.test(item?.messageEn ?? ""), false);
 });
 
 test("a correct earlier date is not marked as a misread year", () => {

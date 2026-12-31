@@ -150,6 +150,27 @@ export async function halfPage(jpeg: Buffer, side: "left" | "right" | "full" = "
   return cropEnlarge(side === "left" ? split.left : split.right, { x: 0, y: 0, w: 1, h: 1 });
 }
 
+export function cropWindow(box?: { x: number; y: number; w: number; h: number } | null): { x: number; y: number; w: number; h: number } {
+  const pad = 0.15;
+  const boxX = Math.max(0, Math.min(1, box?.x ?? 0));
+  const boxY = Math.max(0, Math.min(1, box?.y ?? 0));
+  const boxW = Math.max(0.01, Math.min(1 - boxX, box?.w ?? 1));
+  const boxH = Math.max(0.01, Math.min(1 - boxY, box?.h ?? 1));
+  let w = Math.min(1, boxW + pad * 2);
+  let h = Math.min(1, boxH + pad * 2);
+  let x = boxX + boxW / 2 - w / 2;
+  let y = boxY + boxH / 2 - h / 2;
+  if (x < 0) x = 0;
+  if (y < 0) y = 0;
+  if (x + w > 1) x = Math.max(0, 1 - w);
+  if (y + h > 1) y = Math.max(0, 1 - h);
+  if (x > boxX) x = boxX;
+  if (y > boxY) y = boxY;
+  if (x + w < boxX + boxW) w = Math.min(1 - x, boxX + boxW - x);
+  if (y + h < boxY + boxH) h = Math.min(1 - y, boxY + boxH - y);
+  return { x, y, w, h };
+}
+
 export async function cropEnlarge(
   jpeg: Buffer,
   box?: { x: number; y: number; w: number; h: number } | null,
@@ -159,21 +180,11 @@ export async function cropEnlarge(
   const width = meta.width ?? 0;
   const height = meta.height ?? 0;
   if (!width || !height) return jpeg;
-  const pad = 0.07;
-  const boxX = box?.x ?? 0;
-  const boxY = box?.y ?? 0;
-  const boxW = box?.w ?? 1;
-  const boxH = box?.h ?? 1;
-  const w = Math.min(1, Math.max(0.18, boxW + pad * 2));
-  const h = Math.min(1, Math.max(0.12, boxH + pad * 2));
-  let x = boxX + boxW / 2 - w / 2;
-  let y = boxY + boxH / 2 - h / 2;
-  if (x < 0) x = 0;
-  if (y < 0) y = 0;
-  if (x + w > 1) x = 1 - w;
-  if (y + h > 1) y = 1 - h;
-  x = Math.max(0, x);
-  y = Math.max(0, y);
+  const window = cropWindow(box);
+  const x = window.x;
+  const y = window.y;
+  const w = window.w;
+  const h = window.h;
   const left = Math.round(x * width);
   const top = Math.round(y * height);
   const cropWidth = Math.max(1, Math.min(width - left, Math.round(w * width)));
