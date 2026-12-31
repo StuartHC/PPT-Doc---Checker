@@ -1442,6 +1442,9 @@ function rabiesScore(row: VaccineRow): number {
 
 function accepted(seenValue: Seen | undefined): boolean {
   if (!seenValue?.value) return false;
+  if (seenValue.documentRole === "passport") {
+    return seenValue.confidence === "high" && seenValue.agreed !== false;
+  }
   return confident(seenValue.confidence) || seenValue.agreed === true;
 }
 

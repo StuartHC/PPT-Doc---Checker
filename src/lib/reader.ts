@@ -15,14 +15,15 @@ Rules:
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.
 - If the page is an older certificate from a previous move, set historical true.
-- For critical fields, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1.
+- For critical fields, give a crop box as fractions of page width and height: x, y, w, h between 0 and 1. The box must use this image as it was sent, even if the text is sideways.
+- Set rotateNeeded to 0, 90, 180 or 270: the clockwise turn that would make the text upright. Set spread true only if this image shows two facing pages side by side.
 Return JSON only.`;
 
 const SCHEMA = {
   type: "object",
   additionalProperties: false,
   required: [
-    "readable", "orientation", "rotateNeeded", "docKind", "historical", "certificateNumber", "awbNumber",
+    "readable", "orientation", "rotateNeeded", "spread", "docKind", "historical", "certificateNumber", "awbNumber",
     "departureDate", "arrivalDate", "departureAirport", "destinationAirport", "destinationCountry",
     "consignee", "consignor", "owner", "permitNumber", "permitValidFrom", "permitValidUntil",
     "permitPort", "issueDate", "executionDate", "pets", "notes", "fieldConfidence", "ambiguous", "regions",
@@ -31,6 +32,7 @@ const SCHEMA = {
     readable: { type: "boolean" },
     orientation: { type: "string", enum: ["upright", "rotated", "unknown"] },
     rotateNeeded: { type: "integer", enum: [0, 90, 180, 270] },
+    spread: { type: "boolean" },
     docKind: { type: "string" },
     historical: { type: "boolean" },
     certificateNumber: { type: ["string", "null"] },
@@ -584,6 +586,7 @@ function normalizePage(
     readable: raw.readable !== false,
     orientation: raw.orientation === "rotated" || raw.orientation === "upright" ? raw.orientation : "unknown",
     rotateNeeded: raw.rotateNeeded === 90 || raw.rotateNeeded === 180 || raw.rotateNeeded === 270 ? raw.rotateNeeded : 0,
+    spread: raw.spread === true,
     docKind: typeof raw.docKind === "string" ? raw.docKind : "unknown",
     historical: raw.historical === true,
     certificateNumber: str(raw.certificateNumber),

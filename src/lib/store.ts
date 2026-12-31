@@ -2,11 +2,10 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { CHECK_READER_CALL_LIMIT, MAX_FILE_BYTES, READ_PARALLEL, READ_REQUEST_BUDGET_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
+import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
 import { countUploadPages, renderUploadPage, splitSpread } from "./pages";
 import { fallbackAfterTimeout, pollDeferredRead, readerModel, startDeferredRead, usableRead } from "./reader";
-import { makeUpright } from "./orient";
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
@@ -58,6 +57,8 @@ export interface PageRow {
   read_http_status: number | null;
   read_error_type: string | null;
   spread?: boolean;
+  read_started_ms?: number | null;
+  read_rotation?: number | null;
 }
 
 const ROLES: DocRole[] = ["passport", "cvs", "awb", "permit", "other", "export_certificate", "anexo_c"];
@@ -124,18 +125,18 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
             read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
-            read_rotation, first_json, second_json, third_json, spread
+            read_rotation, first_json, second_json, third_json, spread, read_started_ms
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
 }
 
 export async function getPageImage(pageId: string, checkId: string): Promise<Buffer | null> {
-  const rows = await sql<{ image_jpeg: Buffer | Uint8Array; image_upright: Buffer | Uint8Array | null }>(
-    `select image_jpeg, image_upright from pages where id = $1 and check_id = $2`,
+  const rows = await sql<{ image_jpeg: Buffer | Uint8Array }>(
+    `select image_jpeg from pages where id = $1 and check_id = $2`,
     [pageId, checkId],
   );
-  const image = rows[0]?.image_upright || rows[0]?.image_jpeg;
+  const image = rows[0]?.image_jpeg;
   if (!image) return null;
   return Buffer.isBuffer(image) ? image : Buffer.from(image);
 }
@@ -367,35 +368,23 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
 }> {
   const check = await getCheck(checkId, stage);
   if (!check) throw new Error("Check not found.");
-  const deadline = Date.now() + READ_REQUEST_BUDGET_MS;
   await sql(
-    `update pages set read_status = 'pending', read_started_at = null,
-            error = case when read_status = 'orienting' then 'Orientation did not finish. The page was left for another try.' else error end,
-            read_error_type = case when read_status = 'orienting' then 'orient_interrupted' else read_error_type end
+    `update pages set read_status = 'pending', read_started_at = null
      where check_id = $1 and read_status in ('reading', 'orienting', 'second', 'third') and deferred_id is null`,
     [checkId],
   );
   await finishIfCapped(checkId);
 
   const pages = await loadReadPages(checkId);
-  const inFlight = pages.filter((page) => ["orienting", "reading", "second", "third"].includes(page.read_status) && page.deferred_id);
+  const inFlight = pages.filter((page) => ["reading", "second", "third"].includes(page.read_status) && page.deferred_id);
   for (const page of inFlight) {
-    if (Date.now() > deadline) break;
     await pollOne(page);
   }
 
   const afterPoll = await loadReadPages(checkId);
-  const active = afterPoll.filter((page) => ["orienting", "reading", "second", "third"].includes(page.read_status) && page.deferred_id).length;
+  const active = afterPoll.filter((page) => ["reading", "second", "third"].includes(page.read_status) && page.deferred_id).length;
   const starters = afterPoll.filter((page) => page.read_status === "pending" && (!onlyPageId || page.id === onlyPageId));
-  let orientedThisRequest = false;
-  for (const page of starters.slice(0, Math.max(0, READ_PARALLEL - active))) {
-    if (Date.now() > deadline) break;
-    if (!page.image_upright) {
-      if (orientedThisRequest) break;
-      orientedThisRequest = true;
-    }
-    await startOne(page);
-  }
+  if (active < READ_PARALLEL && starters[0]) await startOne(starters[0]);
 
   const latest = await loadReadPages(checkId);
   const total = latest.length;
@@ -445,7 +434,7 @@ async function loadReadPages(checkId: string): Promise<ReadPage[]> {
   return sql<ReadPage>(
     `select p.id, p.document_id, p.check_id, p.page_number, p.width, p.height, p.read_status,
             p.extraction_json, p.error, p.text_layer, p.image_jpeg, p.read_attempt, p.read_rotation,
-            p.deferred_id, p.deferred_id_b, p.read_started_ms, p.read_effort, p.read_fallback, p.split_top_json,
+            p.deferred_id, p.deferred_id_b, p.read_started_ms, p.read_effort, p.read_fallback, p.read_error_type, p.split_top_json,
             p.image_upright, p.read_phase, p.reader_calls, p.spread, p.first_json, p.second_json, p.third_json,
             d.role, d.filename
      from pages p join documents d on d.id = p.document_id
@@ -478,22 +467,6 @@ async function startOne(page: ReadPage) {
       await finishUncertain(page);
       return;
     }
-    const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
-    if (!page.image_upright) {
-      await sql(`update pages set read_status = 'orienting', read_started_at = now(), read_error_type = null where id = $1`, [page.id]);
-      const oriented = await makeUpright(jpeg, page.text_layer);
-      await sql(
-        `update pages set image_upright = $2, read_rotation = $3, spread = $4, read_status = 'pending', read_phase = 'first',
-                deferred_id = null, read_started_at = null, error = $5, read_error_type = $6, read_fallback = $7
-         where id = $1`,
-        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread, oriented.note, oriented.note ? "orient_fallback" : null, oriented.note],
-      );
-      page.image_upright = oriented.jpeg;
-      page.read_rotation = oriented.rotateNeeded;
-      page.spread = oriented.spread;
-      page.read_phase = "first";
-      if (Date.now() - started > 12_000) return;
-    }
     await startFullRead(page, page.read_phase === "second" || page.read_phase === "third" ? page.read_phase : "first");
   } catch (error) {
     await handleReadFailure(page, error, started);
@@ -501,9 +474,7 @@ async function startOne(page: ReadPage) {
 }
 
 async function startFullRead(page: ReadPage, phase: "first" | "second" | "third") {
-  const upright = page.image_upright
-    ? (Buffer.isBuffer(page.image_upright) ? page.image_upright : Buffer.from(page.image_upright))
-    : (Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg));
+  const upright = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
   const calls = page.spread ? 2 : 1;
   if (!(await canCall(page, calls))) {
     await finishUncertain(page);
@@ -511,10 +482,11 @@ async function startFullRead(page: ReadPage, phase: "first" | "second" | "third"
   }
   const effort = page.read_effort || (needsDoubleRead(page.role) ? "medium" : "low");
   const status = phase === "first" ? "reading" : phase;
+  const rotation = phase === "third" && (page.read_rotation === 90 || page.read_rotation === 180 || page.read_rotation === 270) ? page.read_rotation : 0;
   if (page.spread) {
     const halves = await splitSpread(upright);
-    const left = await startDeferredRead({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort });
-    const right = await startDeferredRead({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort });
+    const left = await startDeferredRead({ jpeg: halves.left, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
+    const right = await startDeferredRead({ jpeg: halves.right, pageNumber: page.page_number, pageId: page.id, documentId: page.document_id, roleHint: page.role, filename: page.filename, effort, rotation });
     await bumpCalls(page, 2);
     await sql(
       `update pages set read_status = $2, read_phase = $3, deferred_id = $4, deferred_id_b = $5, split_top_json = null,
@@ -532,6 +504,7 @@ async function startFullRead(page: ReadPage, phase: "first" | "second" | "third"
     roleHint: page.role,
     filename: page.filename,
     effort,
+    rotation,
   });
   await bumpCalls(page, 1);
   await sql(
@@ -571,16 +544,7 @@ async function pollOne(page: ReadPage) {
   if (!page.deferred_id) return;
   const started = page.read_started_ms ?? Date.now();
   try {
-    if (page.read_status === "orienting") {
-      const jpeg = Buffer.isBuffer(page.image_jpeg) ? page.image_jpeg : Buffer.from(page.image_jpeg);
-      const oriented = await makeUpright(jpeg, page.text_layer);
-      await sql(
-        `update pages set image_upright = $2, read_rotation = $3, spread = $4, read_status = 'pending', read_phase = 'first',
-                deferred_id = null, read_started_at = null where id = $1`,
-        [page.id, oriented.jpeg, oriented.rotateNeeded, oriented.spread],
-      );
-      return;
-    }
+    const stuckFor = Date.now() - (page.read_started_ms ?? Date.now());
     const polled = await pollDeferredRead(page.deferred_id, {
       pageNumber: page.page_number,
       pageId: page.id,
@@ -588,9 +552,17 @@ async function pollOne(page: ReadPage) {
     });
     if (!polled.ready) {
       await sql(`update pages set read_http_status = $2 where id = $1`, [page.id, polled.httpStatus || page.read_http_status]);
+      if (stuckFor > stuckLimit()) await restartOrFail(page);
       return;
     }
     let pageRead = sanitizePage(polled.page);
+    if (!page.spread && pageRead.spread && !page.deferred_id_b) {
+      await sql(
+        `update pages set spread = true, read_status = 'pending', deferred_id = null, deferred_id_b = null, split_top_json = null, read_http_status = 200 where id = $1`,
+        [page.id],
+      );
+      return;
+    }
     if (page.deferred_id_b) {
       if (!page.split_top_json) {
         await sql(`update pages set split_top_json = $2::jsonb where id = $1`, [page.id, JSON.stringify(pageRead)]);
@@ -601,7 +573,10 @@ async function pollOne(page: ReadPage) {
         pageId: page.id,
         documentId: page.document_id,
       });
-      if (!right.ready) return;
+      if (!right.ready) {
+        if (stuckFor > stuckLimit()) await restartOrFail(page);
+        return;
+      }
       pageRead = joinHalves(page.split_top_json, sanitizePage(right.page));
     }
     const siblingText = page.role === "permit" || page.role === "awb"
@@ -627,6 +602,15 @@ async function pollOne(page: ReadPage) {
     }
     if (phase === "second") {
       const first = page.first_json ?? merged;
+      const turn = rotationVote(first, merged);
+      if (turn && await canCall(page, page.spread ? 2 : 1)) {
+        await sql(
+          `update pages set second_json = $2::jsonb, read_status = 'pending', read_phase = 'third', read_rotation = $3,
+                  deferred_id = null, deferred_id_b = null, split_top_json = null where id = $1`,
+          [page.id, JSON.stringify(merged), turn],
+        );
+        return;
+      }
       if (!readsDisagree(first, merged)) {
         await saveRead(page, reconcileFullReads([first, merged]), started, polled.promptTokens, polled.completionTokens);
         return;
@@ -644,12 +628,51 @@ async function pollOne(page: ReadPage) {
   }
 }
 
+function stuckLimit(): number {
+  const override = Number(process.env.READ_STUCK_MS ?? "");
+  return Number.isFinite(override) && override > 0 ? override : DEFERRED_STUCK_MS;
+}
+
+async function restartOrFail(page: ReadPage) {
+  if (page.read_error_type !== "restarted") {
+    await sql(
+      `update pages set read_status = 'pending', deferred_id = null, deferred_id_b = null, split_top_json = null,
+              read_started_at = null, read_error_type = 'restarted', error = 'The reader job stayed unfinished and was started once more.'
+       where id = $1`,
+      [page.id],
+    );
+    return;
+  }
+  await sql(
+    `update pages set read_status = 'error', deferred_id = null, deferred_id_b = null, read_started_at = null,
+            read_error_type = 'stuck', error = 'The reader job did not finish after one restart.'
+     where id = $1`,
+    [page.id],
+  );
+}
+
+function rotationVote(first: PageRead, second: PageRead): 0 | 90 | 180 | 270 {
+  const left = first.rotateNeeded ?? 0;
+  const right = second.rotateNeeded ?? 0;
+  if (left === 90 || left === 180 || left === 270) return left;
+  if (right === 90 || right === 180 || right === 270) return right;
+  return 0;
+}
+
+function displayRotation(reads: (PageRead | null)[]): number {
+  const values = reads.filter((item): item is PageRead => Boolean(item)).map((item) => item.rotateNeeded ?? 0);
+  if (!values.length) return 0;
+  if (values.every((value) => value === values[0])) return values[0];
+  return values.find((value) => value !== 0) ?? 0;
+}
+
 async function saveRead(page: ReadPage, read: PageRead, started: number, promptTokens: number | null, completionTokens: number | null) {
+  const rotation = displayRotation([page.first_json, page.second_json, page.third_json, read]);
   await sql(
     `update pages set read_status = 'read', read_phase = 'done', extraction_json = $2::jsonb, error = null, deferred_id = null, deferred_id_b = null,
-            read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null,
+            read_started_at = null, read_duration_ms = $3, read_http_status = 200, read_error_type = null, read_rotation = $6,
             read_prompt_tokens = $4, read_completion_tokens = $5 where id = $1`,
-    [page.id, JSON.stringify(read), Date.now() - started, promptTokens, completionTokens],
+    [page.id, JSON.stringify(read), Date.now() - started, promptTokens, completionTokens, rotation],
   );
 }
 

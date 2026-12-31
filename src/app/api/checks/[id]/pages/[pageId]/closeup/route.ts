@@ -1,5 +1,5 @@
 import { requireViewer } from "@/lib/auth";
-import { cropEnlarge, halfPage } from "@/lib/pages";
+import { cropEnlarge, halfPage, rotateJpeg } from "@/lib/pages";
 import { getCheck, getPageImage, listPages } from "@/lib/store";
 import type { PageRead } from "@/lib/types";
 
@@ -30,8 +30,13 @@ export async function GET(
   const cropped = reliable
     ? await cropEnlarge(image, region)
     : await cropEnlarge(image, { x: 0, y: 0, w: 1, h: 1 });
+  const reported = read?.rotateNeeded;
+  const turn = page?.read_rotation === 90 || page?.read_rotation === 180 || page?.read_rotation === 270
+    ? page.read_rotation
+    : reported === 90 || reported === 180 || reported === 270 ? reported : 0;
+  const shown = turn ? await rotateJpeg(cropped, turn) : cropped;
   void halfPage;
-  return new Response(new Uint8Array(cropped), {
+  return new Response(new Uint8Array(shown), {
     headers: { "content-type": "image/jpeg", "cache-control": "private, no-store" },
   });
 }

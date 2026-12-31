@@ -31,6 +31,21 @@ test("a low-confidence matching batch stays visible and is not accepted from one
   assert.notEqual(result.outcome, "all_good");
 });
 
+test("a medium passport batch cannot be accepted or become a confirmed problem", () => {
+  const matching = cleanSet();
+  matching.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB12", "passport", "medium");
+  const matched = compareShipment({ destination: "AE", documents: matching });
+  assert.notEqual(matched.outcome, "all_good");
+  assert.ok(matched.findings.some((item) => item.field === "rabies batch" && item.severity === "check" && item.earlierSource === "passport"));
+
+  const different = cleanSet();
+  different.find((item) => item.role === "passport")!.pets[0].rabies[0].batch = S("AB13", "passport", "medium");
+  const changed = compareShipment({ destination: "AE", documents: different });
+  assert.equal(changed.findings.some((item) => item.field === "rabies batch" && item.severity === "problem"), false);
+  assert.ok(changed.findings.some((item) => item.field === "rabies batch" && item.severity === "check"));
+  assert.notEqual(changed.outcome, "all_good");
+});
+
 test("two agreeing reads of a matching batch can be accepted", () => {
   const documents = cleanSet();
   const batch = S("AB12", "cvs", "low");
