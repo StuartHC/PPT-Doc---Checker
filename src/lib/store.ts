@@ -4,7 +4,7 @@ import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
 import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
-import { countUploadPages, renderUploadPage, splitSpread } from "./pages";
+import { countUploadPages, pageLooksBlank, renderUploadPage, splitSpread } from "./pages";
 import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usableRead } from "./reader";
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
@@ -61,6 +61,7 @@ export interface PageRow {
   attempt_log?: { reason: string; durationMs: number; phase?: string; kind?: string; source?: string; at?: number }[];
   read_started_ms?: number | null;
   read_rotation?: number | null;
+  pick_suggested?: boolean | null;
 }
 
 const ROLES: DocRole[] = ["passport", "cvs", "awb", "permit", "other", "export_certificate", "anexo_c"];
@@ -127,7 +128,7 @@ export async function listPages(checkId: string): Promise<PageRow[]> {
     `select id, document_id, check_id, page_number, width, height, read_status, extraction_json, error, text_layer,
             read_attempt, read_model, read_duration_ms, read_http_status, read_error_type,
             read_effort, read_fallback, read_prompt_tokens, read_completion_tokens,
-            read_rotation, first_json, second_json, third_json, spread, read_started_ms, attempt_log
+            read_rotation, first_json, second_json, third_json, spread, read_started_ms, attempt_log, pick_suggested
      from pages where check_id = $1 order by document_id, page_number`,
     [checkId],
   );
@@ -388,12 +389,14 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
     }
     const started = Date.now();
     const rendered = await renderUploadPage(bytes, stored.mime, stored.filename, pageNumber);
+    const passport = doc.role === "passport";
+    const suggested = passport ? !(await pageLooksBlank(rendered.jpeg)) : null;
     const inserted = await sql<{ id: string }>(
-      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status)
-       values ($1, $2, $3, $4, $5, $6, $7, $8, 'pending')
+      `insert into pages (id, document_id, check_id, page_number, image_jpeg, width, height, text_layer, read_status, pick_suggested)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
        on conflict (document_id, page_number) do nothing
        returning id`,
-      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer],
+      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer, passport ? "hold" : "pending", suggested],
     );
     logEvent("prepare_page", {
       status: inserted.length ? "ok" : "exists",
@@ -410,6 +413,27 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
     return { done: false, documentId: doc.id, filename: doc.filename, pageNumber, pageCount: need };
   }
   return { done: true };
+}
+
+export async function confirmPassportPages(checkId: string, stage: string, pageIds: string[]): Promise<void> {
+  const check = await getCheck(checkId, stage);
+  if (!check) throw new Error("Check not found.");
+  const chosen = new Set(pageIds.filter((id) => typeof id === "string" && id));
+  if (!chosen.size) throw new Error("Pick at least one passport page.");
+  const pages = await sql<{ id: string }>(
+    `select pages.id from pages join documents on documents.id = pages.document_id
+     where pages.check_id = $1 and documents.role = 'passport' and pages.read_status in ('hold', 'skipped', 'pending')`,
+    [checkId],
+  );
+  if (!pages.length) throw new Error("There are no passport pages to pick.");
+  if ([...chosen].some((id) => !pages.some((page) => page.id === id))) throw new Error("That passport page is not on this check.");
+  for (const page of pages) {
+    await sql(
+      `update pages set read_status = $2, error = null where id = $1`,
+      [page.id, chosen.has(page.id) ? "pending" : "skipped"],
+    );
+  }
+  await touch(checkId, "reading");
 }
 
 export async function deleteDocument(checkId: string, documentId: string, stage: string): Promise<void> {
@@ -432,6 +456,7 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   pagesDone?: number;
   pagesTotal?: number;
   waiting?: boolean;
+  waitingForPages?: boolean;
   failures?: { filename: string; pageNumber: number; error: string }[];
   error?: string;
 }> {
@@ -476,11 +501,13 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
     .filter((page) => page.read_status === "error")
     .map((page) => ({ filename: page.filename, pageNumber: page.page_number, error: page.error || "Could not read this page." }));
   const remaining = latest.filter((page) => ["pending", "orienting", "reading", "second", "third"].includes(page.read_status));
+  const waitingForPages = latest.some((page) => page.read_status === "hold");
   const current = remaining[0] ?? latest.find((page) => page.read_status === "error");
   if (remaining.length === 0) await finishDocuments(checkId);
   else await touch(checkId, "reading");
   return {
     done: remaining.length === 0,
+    waitingForPages,
     waiting: remaining.some((page) => page.read_status !== "pending"),
     pageId: current?.id,
     pageNumber: current?.page_number,
@@ -856,7 +883,7 @@ async function finishIfCapped(checkId: string) {
   if (Number(checks[0]?.reader_calls ?? 0) < CHECK_READER_CALL_LIMIT) return;
   const pages = await loadReadPages(checkId);
   for (const page of pages) {
-    if (page.read_status === "read" || page.read_status === "error") continue;
+    if (page.read_status === "read" || page.read_status === "error" || page.read_status === "hold" || page.read_status === "skipped") continue;
     await finishUncertain(page);
   }
 }
@@ -969,7 +996,7 @@ async function finishDocuments(checkId: string) {
     if (failed.length) {
       extraction.unreadablePages.push(...failed.map((page) => page.page_number));
     }
-    const pending = pages.some((page) => ["pending", "orienting", "reading", "second", "third"].includes(page.read_status))
+    const pending = pages.some((page) => ["pending", "hold", "orienting", "reading", "second", "third"].includes(page.read_status))
       || ((doc.page_count ?? 0) > pages.length);
     await sql(
       `update documents set read_status = $2, extraction_json = $3::jsonb, error = $4 where id = $1`,
@@ -1013,7 +1040,7 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     role: doc.role,
     read: Boolean(doc.extraction_json),
     filename: doc.filename,
-    unreadPages: pageRows.filter((page) => page.document_id === doc.id && page.read_status !== "read").map((page) => page.page_number),
+    unreadPages: pageRows.filter((page) => page.document_id === doc.id && page.read_status !== "read" && page.read_status !== "skipped").map((page) => page.page_number),
   }));
   for (const doc of docs) {
     if (!doc.extraction_json) continue;

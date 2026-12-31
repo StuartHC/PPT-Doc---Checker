@@ -212,6 +212,13 @@ export function defaultCriticalBoxes(): { field: string; x: number; y: number; w
   ];
 }
 
+export async function pageLooksBlank(jpeg: Buffer): Promise<boolean> {
+  const stats = await sharp(jpeg).greyscale().stats();
+  const channel = stats.channels[0];
+  if (!channel) return false;
+  return channel.mean >= 245 && channel.stdev <= 12;
+}
+
 export async function shrinkForModel(jpeg: Buffer, roleHint = ""): Promise<Buffer> {
   const meta = await sharp(jpeg).metadata();
   const longEdge = Math.max(meta.width ?? 0, meta.height ?? 0);
