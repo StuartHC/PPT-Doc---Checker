@@ -31,6 +31,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       byteSize: Number(body?.byteSize ?? 0),
       sha256: body?.sha256,
       replace: Boolean(body?.replace),
+      ownerSub: identity.sub,
     });
     if (started.duplicate) {
       return json({

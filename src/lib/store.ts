@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { sql } from "./db";
 import { compareShipment } from "./compare";
 import { anexoFromPages, applyCorrections, extractionFromPages } from "./extract";
-import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_FILE_BYTES, READ_PARALLEL, READ_STALE_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
+import { CHECK_READER_CALL_LIMIT, DEFERRED_STUCK_MS, MAX_CHECKS_PER_VIEWER, MAX_DOCUMENTS_PER_CHECK, MAX_FILE_BYTES, READ_PARALLEL, READ_STALE_MS, UPLOAD_CHUNK_BYTES, pageCallLimit } from "./limits";
 import { logEvent, safeError } from "./log";
 import { chooseRotation } from "./orient";
 import { countUploadPages, pageLooksBlank, renderUploadPage, splitSpread } from "./pages";
@@ -10,6 +10,7 @@ import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usab
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import { keyDetailsError, readKeyDetails } from "./key-details";
+import { buildMasterRecord, masterAsKeyDetails, type MasterRecord } from "./master-record";
 import type { CheckResult, DocExtraction, DocRole, KeyDetails, PageRead } from "./types";
 import { joinHalves, markPageUncertain, needsDoubleRead, readsDisagree, reconcileFullReads, sanitizePage } from "./verify";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
@@ -29,6 +30,11 @@ export interface CheckRow {
   route_504s?: number;
   key_details?: KeyDetails | null;
   read_other_papers?: boolean;
+  master_record?: import("./master-record").MasterRecord | null;
+  travel_date?: string | null;
+  origin?: string | null;
+  approved_at?: string | null;
+  approved_by?: string | null;
 }
 
 export interface DocumentRow {
@@ -76,21 +82,23 @@ export function isRole(value: string): value is DocRole {
   return ROLES.includes(value as DocRole);
 }
 
-export async function listChecks(stage: string): Promise<CheckRow[]> {
+export async function listChecks(stage: string, ownerSub?: string): Promise<CheckRow[]> {
   return sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
-     from checks where stage = $1 order by updated_at desc`,
-    [stage],
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers,
+            master_record, travel_date, origin, approved_at::text, approved_by
+     from checks where stage = $1 and ($2::text is null or created_by_sub = $2) order by updated_at desc`,
+    [stage, ownerSub ?? null],
   );
 }
 
-export async function getCheck(id: string, stage: string): Promise<CheckRow | null> {
+export async function getCheck(id: string, stage: string, ownerSub?: string): Promise<CheckRow | null> {
   const rows = await sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
-     from checks where id = $1 and stage = $2`,
-    [id, stage],
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers,
+            master_record, travel_date, origin, approved_at::text, approved_by
+     from checks where id = $1 and stage = $2 and ($3::text is null or created_by_sub = $3)`,
+    [id, stage, ownerSub ?? null],
   );
   return rows[0] ?? null;
 }
@@ -101,12 +109,19 @@ export async function createCheck(input: {
   destination: string;
   sub: string;
   name: string;
+  origin?: string;
+  travelDate?: string;
 }): Promise<CheckRow> {
+  const existing = await sql<{ n: string }>(
+    `select count(*)::text as n from checks where stage = $1 and created_by_sub = $2`,
+    [input.stage, input.sub],
+  );
+  if (Number(existing[0]?.n ?? 0) >= MAX_CHECKS_PER_VIEWER) throw new Error("This account already has the maximum number of checks.");
   const id = randomUUID();
   await sql(
-    `insert into checks (id, stage, title, destination, status, created_by_sub, created_by_name)
-     values ($1, $2, $3, $4, 'draft', $5, $6)`,
-    [id, input.stage, input.title, input.destination, input.sub, input.name],
+    `insert into checks (id, stage, title, destination, status, created_by_sub, created_by_name, origin, travel_date)
+     values ($1, $2, $3, $4, 'draft', $5, $6, $7, $8)`,
+    [id, input.stage, input.title, input.destination, input.sub, input.name, input.origin?.trim() || null, input.travelDate?.trim() || null],
   );
   const row = await getCheck(id, input.stage);
   if (!row) throw new Error("Could not create the check.");
@@ -117,8 +132,8 @@ export function certificateOnly(check: CheckRow): boolean {
   return Boolean(readKeyDetails(check.key_details)) && check.read_other_papers !== true;
 }
 
-export async function saveKeyDetails(checkId: string, stage: string, details: KeyDetails, readOtherPapers: boolean): Promise<CheckRow> {
-  const check = await getCheck(checkId, stage);
+export async function saveKeyDetails(checkId: string, stage: string, details: KeyDetails, readOtherPapers: boolean, ownerSub?: string): Promise<CheckRow> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   const error = keyDetailsError(details);
   if (error) throw new Error(error);
@@ -127,14 +142,15 @@ export async function saveKeyDetails(checkId: string, stage: string, details: Ke
      where id = $1`,
     [checkId, JSON.stringify(details), readOtherPapers],
   );
-  await applyReadScope(checkId, stage);
-  const row = await getCheck(checkId, stage);
+  await applyReadScope(checkId, stage, ownerSub);
+  await refreshMasterRecord(checkId, stage, ownerSub);
+  const row = await getCheck(checkId, stage, ownerSub);
   if (!row) throw new Error("Check not found.");
   return row;
 }
 
-export async function applyReadScope(checkId: string, stage: string): Promise<void> {
-  const check = await getCheck(checkId, stage);
+export async function applyReadScope(checkId: string, stage: string, ownerSub?: string): Promise<void> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) return;
   if (certificateOnly(check)) {
     await sql(
@@ -161,10 +177,10 @@ export async function applyReadScope(checkId: string, stage: string): Promise<vo
   }
 }
 
-export async function deleteCheck(id: string, stage: string): Promise<boolean> {
+export async function deleteCheck(id: string, stage: string, ownerSub?: string): Promise<boolean> {
   const rows = await sql<{ id: string }>(
-    `delete from checks where id = $1 and stage = $2 returning id`,
-    [id, stage],
+    `delete from checks where id = $1 and stage = $2 and ($3::text is null or created_by_sub = $3) returning id`,
+    [id, stage, ownerSub ?? null],
   );
   return rows.length > 0;
 }
@@ -205,8 +221,9 @@ export async function addDocument(input: {
   filename: string;
   mime: string;
   bytes: Buffer;
+  ownerSub?: string;
 }): Promise<DocumentRow> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
   if (input.bytes.length > MAX_FILE_BYTES) throw new Error("That file is larger than 40 MB.");
   const hash = sha256Hex(input.bytes);
@@ -216,6 +233,8 @@ export async function addDocument(input: {
     (error as Error & { duplicateId?: string }).duplicateId = duplicate.id;
     throw error;
   }
+  const saved = await sql<{ n: string }>(`select count(*)::text as n from documents where check_id = $1`, [input.checkId]);
+  if (Number(saved[0]?.n ?? 0) >= MAX_DOCUMENTS_PER_CHECK) throw new Error("This check already has the maximum number of files.");
   const pageCount = await countUploadPages(input.bytes, input.mime, input.filename);
   const documentId = randomUUID();
   await sql(
@@ -249,8 +268,9 @@ export async function startUpload(input: {
   byteSize: number;
   sha256?: string;
   replace?: boolean;
+  ownerSub?: string;
 }): Promise<{ sessionId: string; chunkSize: number; chunkCount: number; duplicate?: DocumentRow }> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
   if (input.byteSize <= 0) throw new Error("That file is empty.");
   if (input.byteSize > MAX_FILE_BYTES) throw new Error("That file is larger than 40 MB.");
@@ -260,8 +280,10 @@ export async function startUpload(input: {
   }
   if (input.replace) {
     const existing = (await listDocuments(input.checkId)).filter((doc) => doc.role === input.role);
-    for (const doc of existing) await deleteDocument(input.checkId, doc.id, input.stage);
+    for (const doc of existing) await deleteDocument(input.checkId, doc.id, input.stage, input.ownerSub);
   }
+  const saved = await sql<{ n: string }>(`select count(*)::text as n from documents where check_id = $1`, [input.checkId]);
+  if (Number(saved[0]?.n ?? 0) >= MAX_DOCUMENTS_PER_CHECK) throw new Error("This check already has the maximum number of files.");
   const sessionId = randomUUID();
   const chunks = expectedChunkCount(input.byteSize);
   await sql(
@@ -278,8 +300,9 @@ export async function saveUploadChunk(input: {
   sessionId: string;
   index: number;
   bytes: Buffer;
+  ownerSub?: string;
 }): Promise<void> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
   const sessions = await sql<{ id: string; chunk_count: number; chunk_size: number; byte_size: number; status: string }>(
     `select id, chunk_count, chunk_size, byte_size, status from upload_sessions where id = $1 and check_id = $2`,
@@ -303,8 +326,9 @@ export async function completeUpload(input: {
   checkId: string;
   stage: string;
   sessionId: string;
+  ownerSub?: string;
 }): Promise<DocumentRow> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
   const sessions = await sql<{
     id: string;
@@ -343,6 +367,7 @@ export async function completeUpload(input: {
     filename: session.filename,
     mime: session.mime,
     bytes: assembled,
+    ownerSub: input.ownerSub,
   });
   await sql(`update upload_sessions set status = 'complete' where id = $1`, [input.sessionId]);
   await sql(`delete from upload_chunks where session_id = $1`, [input.sessionId]);
@@ -371,7 +396,7 @@ async function dropDuplicatePages(checkId: string) {
   if (!drop.length) return;
   for (const id of drop) await sql(`delete from pages where id = $1`, [id]);
   await sql(
-    `update checks set reader_calls = coalesce((select sum(reader_calls) from pages where check_id = $1), 0) where id = $1`,
+    `update checks set reader_calls = greatest(reader_calls, coalesce((select sum(reader_calls) from pages where check_id = $1), 0)) where id = $1`,
     [checkId],
   );
 }
@@ -399,14 +424,14 @@ async function saveSingleRead(page: ReadPage, read: PageRead, reason: string) {
   );
 }
 
-export async function prepareNextPage(checkId: string, stage: string): Promise<{
+export async function prepareNextPage(checkId: string, stage: string, ownerSub?: string): Promise<{
   done: boolean;
   documentId?: string;
   filename?: string;
   pageNumber?: number;
   pageCount?: number;
 }> {
-  const check = await getCheck(checkId, stage);
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   const docs = await listDocuments(checkId);
   for (const doc of docs) {
@@ -471,8 +496,8 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
   return { done: true };
 }
 
-export async function confirmPassportPages(checkId: string, stage: string, pageIds: string[]): Promise<void> {
-  const check = await getCheck(checkId, stage);
+export async function confirmPassportPages(checkId: string, stage: string, pageIds: string[], ownerSub?: string): Promise<void> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   const chosen = new Set(pageIds.filter((id) => typeof id === "string" && id));
   if (!chosen.size) throw new Error("Pick at least one passport page.");
@@ -504,8 +529,8 @@ export async function confirmPassportPages(checkId: string, stage: string, pageI
   await touch(checkId, "reading");
 }
 
-export async function deleteDocument(checkId: string, documentId: string, stage: string): Promise<void> {
-  const check = await getCheck(checkId, stage);
+export async function deleteDocument(checkId: string, documentId: string, stage: string, ownerSub?: string): Promise<void> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   await sql(`delete from pages where document_id = $1 and check_id = $2`, [documentId, checkId]);
   await sql(`delete from documents where id = $1 and check_id = $2`, [documentId, checkId]);
@@ -513,7 +538,7 @@ export async function deleteDocument(checkId: string, documentId: string, stage:
   await touch(checkId, "draft");
 }
 
-export async function readNextPage(checkId: string, stage: string, onlyPageId?: string): Promise<{
+export async function readNextPage(checkId: string, stage: string, onlyPageId?: string, ownerSub?: string): Promise<{
   done: boolean;
   pageId?: string;
   pageNumber?: number;
@@ -528,7 +553,7 @@ export async function readNextPage(checkId: string, stage: string, onlyPageId?: 
   failures?: { filename: string; pageNumber: number; error: string }[];
   error?: string;
 }> {
-  const check = await getCheck(checkId, stage);
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   await sql(
     `update pages set read_status = 'pending', read_started_at = null
@@ -906,9 +931,14 @@ async function saveRead(page: ReadPage, read: PageRead, started: number, promptT
   );
 }
 
+export async function readerCallsUsed(checkId: string): Promise<number> {
+  const checks = await sql<{ reader_calls: number }>(`select reader_calls from checks where id = $1`, [checkId]);
+  const pages = await sql<{ reader_calls: string }>(`select coalesce(sum(reader_calls), 0)::text as reader_calls from pages where check_id = $1`, [checkId]);
+  return Math.max(Number(checks[0]?.reader_calls ?? 0), Number(pages[0]?.reader_calls ?? 0));
+}
+
 async function canCall(page: ReadPage, extra: number): Promise<boolean> {
-  const checks = await sql<{ reader_calls: string }>(`select coalesce(sum(reader_calls), 0)::text as reader_calls from pages where check_id = $1`, [page.check_id]);
-  const checkCalls = Number(checks[0]?.reader_calls ?? 0);
+  const checkCalls = await readerCallsUsed(page.check_id);
   const timeouts = page.read_fallback === "timeout" ? 0 : 0;
   void timeouts;
   return (page.reader_calls ?? 0) + extra <= pageCallLimit(Boolean(page.spread)) + 2 && checkCalls + extra <= CHECK_READER_CALL_LIMIT;
@@ -949,8 +979,7 @@ async function finishUncertain(page: ReadPage) {
 }
 
 async function finishIfCapped(checkId: string) {
-  const checks = await sql<{ reader_calls: string }>(`select coalesce(sum(reader_calls), 0)::text as reader_calls from pages where check_id = $1`, [checkId]);
-  if (Number(checks[0]?.reader_calls ?? 0) < CHECK_READER_CALL_LIMIT) return;
+  if (await readerCallsUsed(checkId) < CHECK_READER_CALL_LIMIT) return;
   const pages = await loadReadPages(checkId);
   for (const page of pages) {
     if (page.read_status === "read" || page.read_status === "error" || page.read_status === "hold" || page.read_status === "skipped") continue;
@@ -1081,8 +1110,8 @@ async function finishDocuments(checkId: string) {
   await touch(checkId, still[0]?.n === "0" ? "ready" : "reading");
 }
 
-export async function recompareStored(checkId: string, stage: string): Promise<CheckResult> {
-  const check = await getCheck(checkId, stage);
+export async function recompareStored(checkId: string, stage: string, ownerSub?: string): Promise<CheckResult> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   const pages = await sql<{ id: string; document_id: string; first_json: PageRead | null; second_json: PageRead | null; third_json: PageRead | null }>(
     `select id, document_id, first_json, second_json, third_json from pages where check_id = $1`,
@@ -1094,7 +1123,7 @@ export async function recompareStored(checkId: string, stage: string): Promise<C
     await sql(`update pages set extraction_json = $2::jsonb where id = $1`, [page.id, JSON.stringify(reconcileFullReads(reads))]);
   }
   await finishDocuments(checkId);
-  return runCompare(checkId, stage);
+  return runCompare(checkId, stage, ownerSub);
 }
 
 function pageSeconds(page: { read_started_ms?: number | null }, started: number): number {
@@ -1111,8 +1140,8 @@ async function compareWhenReady(checkId: string, stage: string) {
   await runCompare(checkId, stage);
 }
 
-export async function runCompare(checkId: string, stage: string): Promise<CheckResult> {
-  const check = await getCheck(checkId, stage);
+export async function runCompare(checkId: string, stage: string, ownerSub?: string): Promise<CheckResult> {
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) throw new Error("Check not found.");
   const docs = await listDocuments(checkId);
   const corrections = await sql<{ document_id: string; field_path: string; value: string }>(
@@ -1157,9 +1186,10 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     destination: check.destination,
     documents: extractions,
     uploaded: onlyCertificate ? uploaded.filter((doc) => doc.role === "export_certificate" || doc.role === "anexo_c") : uploaded,
-    typed: readKeyDetails(check.key_details),
+    typed: readKeyDetails(check.key_details) ?? (check.master_record?.confirmed ? masterAsKeyDetails(check.master_record) : null),
     readOtherPapers: check.read_other_papers === true,
   });
+  await refreshMasterRecord(checkId, stage, ownerSub);
   if (eyes.length && result.outcome === "all_good") {
     result.eyeConfirmed = eyes.map((eye) => ({
       field: eye.field,
@@ -1168,8 +1198,8 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
       confirmedBy: eye.confirmed_by,
       confirmedAt: eye.confirmed_at,
     }));
-    result.summaryEn = `All good. ${eyes.length} value${eyes.length === 1 ? "" : "s"} were confirmed by eye.`;
-    result.summaryEs = `Todo correcto. ${eyes.length} valor${eyes.length === 1 ? "" : "es"} se confirmaron a ojo.`;
+    result.summaryEn = `All good. ${eyes.length} value${eyes.length === 1 ? " was" : "s were"} confirmed by eye.`;
+    result.summaryEs = `Todo correcto. ${eyes.length} valor${eyes.length === 1 ? "" : "es"} ${eyes.length === 1 ? "se confirmó" : "se confirmaron"} a ojo.`;
   }
   await sql(
     `update checks set result_json = $2::jsonb, outcome = $3, status = 'checked', updated_at = now() where id = $1`,
@@ -1187,8 +1217,9 @@ export async function saveEyeConfirmation(input: {
   paper: string;
   value: string;
   name: string;
+  ownerSub?: string;
 }): Promise<void> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
   await sql(
     `insert into eye_confirmations (id, check_id, document_id, field_path, field, paper, value, confirmed_by)
@@ -1204,19 +1235,115 @@ export async function saveCorrection(input: {
   fieldPath: string;
   value: string;
   name: string;
+  ownerSub?: string;
+  reason?: string;
 }): Promise<void> {
-  const check = await getCheck(input.checkId, input.stage);
+  const check = await getCheck(input.checkId, input.stage, input.ownerSub);
   if (!check) throw new Error("Check not found.");
+  const previous = await previousReading(input.checkId, input.documentId, input.fieldPath);
   await sql(
     `insert into corrections (id, check_id, document_id, field_path, value, created_by_name)
      values ($1, $2, $3, $4, $5, $6)`,
     [randomUUID(), input.checkId, input.documentId, input.fieldPath, input.value, input.name],
   );
+  await sql(
+    `insert into audit_events (id, check_id, kind, field, previous_value, next_value, reason, actor_name)
+     values ($1, $2, 'correction', $3, $4, $5, $6, $7)`,
+    [randomUUID(), input.checkId, input.fieldPath, previous, input.value, input.reason?.trim() || "Manual correction", input.name],
+  );
   await touch(input.checkId, "ready");
 }
 
-export async function checkDetail(checkId: string, stage: string) {
-  const check = await getCheck(checkId, stage);
+export async function refreshMasterRecord(checkId: string, stage: string, ownerSub?: string): Promise<MasterRecord | null> {
+  const check = await getCheck(checkId, stage, ownerSub);
+  if (!check) return null;
+  const docs = await listDocuments(checkId);
+  const passport = docs.find((doc) => doc.role === "passport" && doc.extraction_json)?.extraction_json ?? null;
+  const previous = check.master_record ?? null;
+  const record = buildMasterRecord(passport, readKeyDetails(check.key_details), previous?.confirmed === true);
+  await sql(`update checks set master_record = $2::jsonb, updated_at = now() where id = $1`, [checkId, JSON.stringify(record)]);
+  return record;
+}
+
+export async function confirmMasterRecord(checkId: string, stage: string, actor: string, ownerSub?: string): Promise<MasterRecord> {
+  const record = await refreshMasterRecord(checkId, stage, ownerSub);
+  if (!record) throw new Error("Check not found.");
+  if (record.uncertain.length) throw new Error("Confirm or type every uncertain critical field first.");
+  const confirmed = { ...record, confirmed: true };
+  await sql(`update checks set master_record = $2::jsonb, updated_at = now() where id = $1`, [checkId, JSON.stringify(confirmed)]);
+  await sql(
+    `insert into audit_events (id, check_id, kind, field, next_value, reason, actor_name)
+     values ($1, $2, 'master_confirmed', 'master record', null, 'Passport master record confirmed', $3)`,
+    [randomUUID(), checkId, actor],
+  );
+  return confirmed;
+}
+
+async function previousReading(checkId: string, documentId: string, fieldPath: string): Promise<string | null> {
+  const docs = await sql<{ extraction_json: DocExtraction | null }>(
+    `select extraction_json from documents where id = $1 and check_id = $2`,
+    [documentId, checkId],
+  );
+  const extraction = docs[0]?.extraction_json;
+  if (!extraction) return null;
+  const parts = fieldPath.split(".");
+  let cursor: unknown = extraction;
+  for (const part of parts) {
+    if (cursor == null || typeof cursor !== "object") return null;
+    cursor = (cursor as Record<string, unknown>)[part];
+  }
+  if (cursor && typeof cursor === "object" && "value" in cursor) {
+    const value = (cursor as { value?: unknown }).value;
+    return typeof value === "string" ? value : null;
+  }
+  return typeof cursor === "string" ? cursor : null;
+}
+
+export async function approveCheck(checkId: string, stage: string, actor: string, ownerSub?: string): Promise<CheckRow> {
+  const check = await getCheck(checkId, stage, ownerSub);
+  if (!check) throw new Error("Check not found.");
+  const findings = check.result_json?.findings ?? [];
+  const { canApprove } = await import("./finding-status");
+  if (!check.result_json || !canApprove(findings, check.result_json.outcome)) {
+    throw new Error("This check still has unresolved problems or reviews, so it cannot be approved.");
+  }
+  await sql(
+    `update checks set status = 'approved', approved_at = now(), approved_by = $2, updated_at = now() where id = $1`,
+    [checkId, actor],
+  );
+  await sql(
+    `insert into audit_events (id, check_id, kind, field, next_value, reason, actor_name)
+     values ($1, $2, 'approval', 'shipment', 'approved', 'Approved after verification', $3)`,
+    [randomUUID(), checkId, actor],
+  );
+  const row = await getCheck(checkId, stage, ownerSub);
+  if (!row) throw new Error("Check not found.");
+  return row;
+}
+
+export async function deleteExpiredChecks(stage: string, ownerSub: string, days: number): Promise<number> {
+  const rows = await sql<{ id: string }>(
+    `delete from checks
+     where stage = $1 and created_by_sub = $2 and updated_at < now() - ($3::text || ' days')::interval
+     returning id`,
+    [stage, ownerSub, String(days)],
+  );
+  return rows.length;
+}
+
+export async function listAudit(checkId: string) {
+  return sql<{ id: string; kind: string; field: string | null; previous_value: string | null; next_value: string | null; reason: string | null; actor_name: string; created_at: string }>(
+    `select id, kind, field, previous_value, next_value, reason, actor_name, created_at::text
+     from audit_events where check_id = $1 order by created_at`,
+    [checkId],
+  );
+}
+
+export async function checkDetail(checkId: string, stage: string, ownerSub?: string) {
+  const existing = await getCheck(checkId, stage, ownerSub);
+  if (!existing) return null;
+  if (!existing.master_record) await refreshMasterRecord(checkId, stage, ownerSub);
+  const check = await getCheck(checkId, stage, ownerSub);
   if (!check) return null;
   const documents = await listDocuments(checkId);
   const pages = await listPages(checkId);
@@ -1225,7 +1352,8 @@ export async function checkDetail(checkId: string, stage: string) {
      from corrections where check_id = $1 order by created_at`,
     [checkId],
   );
-  return { check, documents, pages, corrections };
+  const audit = await listAudit(checkId);
+  return { check, documents, pages, corrections, audit };
 }
 
 async function touch(checkId: string, status: string) {

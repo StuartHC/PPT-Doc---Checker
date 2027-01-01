@@ -34,7 +34,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       dateOfBirth: staffDate(details.dateOfBirth),
       sex: details.sex.trim(),
       neutered: (details.neutered ?? "").trim(),
-    }, body?.readOtherPapers === true);
+    }, body?.readOtherPapers === true, identity.sub);
     return json({ check });
   } catch (caught) {
     const message = caught instanceof Error ? caught.message : "Could not save the details.";

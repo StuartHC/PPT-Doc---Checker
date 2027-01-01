@@ -1,26 +1,7 @@
-import { getIdentity, type VerifiedIdentity } from "../../cursor/identity";
+import { requireIdentity, type VerifiedIdentity } from "../../cursor/identity";
 
-export type Viewer = {
-  stage: "production" | "preview";
-  sub: string;
-  name: string;
-  simulated: boolean;
-};
-
-export async function requireViewer(request: Request): Promise<Viewer | Response> {
-  const identity = await getIdentity(request);
-  if (identity.verified) {
-    return {
-      stage: identity.stage,
-      sub: identity.sub,
-      name: viewerName(identity),
-      simulated: identity.simulated,
-    };
-  }
-  if (identity.reason === "missing_header") {
-    return { stage: "production", sub: "public", name: "Visitor", simulated: false };
-  }
-  return json({ error: "unauthorized", reason: identity.reason }, 401);
+export async function requireViewer(request: Request): Promise<VerifiedIdentity | Response> {
+  return requireIdentity(request);
 }
 
 export function json(data: unknown, status = 200): Response {
@@ -39,8 +20,7 @@ export function refuseCrossSite(request: Request): Response | null {
   return null;
 }
 
-export function viewerName(identity: VerifiedIdentity | Viewer): string {
-  if ("kind" in identity && identity.kind === "key") return identity.name || "API key";
-  if ("kind" in identity) return identity.name || identity.email || "Staff";
-  return identity.name || "Staff";
+export function viewerName(identity: VerifiedIdentity): string {
+  if (identity.kind === "key") return identity.name || "API key";
+  return identity.name || identity.email || "Staff";
 }

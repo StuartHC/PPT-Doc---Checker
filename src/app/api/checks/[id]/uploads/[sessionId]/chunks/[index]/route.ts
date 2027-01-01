@@ -25,6 +25,7 @@ export async function PUT(
       sessionId,
       index: Number(index),
       bytes,
+      ownerSub: identity.sub,
     });
     return json({ ok: true });
   } catch (error) {

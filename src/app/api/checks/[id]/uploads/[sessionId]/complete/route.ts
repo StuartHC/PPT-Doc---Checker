@@ -14,7 +14,7 @@ export async function POST(
   if (identity instanceof Response) return identity;
   const { id, sessionId } = await context.params;
   try {
-    const document = await completeUpload({ checkId: id, stage: identity.stage, sessionId });
+    const document = await completeUpload({ checkId: id, stage: identity.stage, sessionId, ownerSub: identity.sub });
     return json({ document }, 201);
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not finish that upload.";

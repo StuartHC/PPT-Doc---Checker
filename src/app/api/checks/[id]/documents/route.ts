@@ -1,6 +1,6 @@
 import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
 import { HOST_BODY_LIMIT_BYTES } from "@/lib/limits";
-import { addDocument, isRole } from "@/lib/store";
+import { addDocument, getCheck, isRole } from "@/lib/store";
 
 export const runtime = "nodejs";
 export const maxDuration = 30;
@@ -15,6 +15,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     return json({ error: "That file is too large to send in one piece. The app will upload it in smaller parts." }, 413);
   }
   const { id } = await context.params;
+  const check = await getCheck(id, identity.stage, identity.sub);
+  if (!check) return json({ error: "Check not found." }, 404);
   const form = await request.formData();
   const role = String(form.get("role") ?? "");
   const replace = String(form.get("replace") ?? "") === "1";
@@ -25,7 +27,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   if (replace) {
     const { listDocuments, deleteDocument } = await import("@/lib/store");
     const existing = (await listDocuments(id)).filter((doc) => doc.role === role);
-    for (const doc of existing) await deleteDocument(id, doc.id, identity.stage);
+    for (const doc of existing) await deleteDocument(id, doc.id, identity.stage, identity.sub);
   }
 
   const saved = [];
@@ -39,6 +41,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
         filename: file.name || "photo.jpg",
         mime: file.type || "application/octet-stream",
         bytes,
+        ownerSub: identity.sub,
       });
       saved.push(doc);
     }
