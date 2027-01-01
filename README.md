@@ -2,7 +2,7 @@
 
 Internal tool for checking a government export health certificate against the pet passport, CVS, air waybill and import permit.
 
-Staff create a check, upload the earlier papers, then later photograph the certificate collected from CEXGAN. The app reads the pages and compares the values with fixed rules. A green light is given only when every required value was read confidently and matches.
+Staff create a check, type the key details from the passport, then photograph the certificate collected from CEXGAN. By default the app reads the certificate and Anexo C and compares those values with the typed details, the certificate itself, and the destination rules. Passport, CVS, permit and air waybill uploads stay optional for the record, and are read only when staff tick Also read the other papers. A green light is given only when every required value was read confidently and matches.
 
 ## Local run
 

@@ -118,6 +118,44 @@ input, select {
   color: var(--text);
 }
 
+.key-form input, .key-form select {
+  min-height: 52px;
+  font-size: 1.15rem;
+  padding: 14px 16px;
+}
+
+.live-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+  border-radius: 14px;
+  padding: 10px 12px;
+  margin-top: 8px;
+}
+.live-row.match { background: var(--green-bg); color: var(--green); }
+.live-row.problem { background: var(--red-bg); color: var(--red); }
+.live-row.check { background: var(--amber-bg); color: var(--amber); }
+.live-row span { display: block; font-size: 0.82rem; font-weight: 700; }
+.live-row strong { display: block; margin-top: 2px; word-break: break-word; }
+
+.check-line {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin-top: 14px;
+  font-weight: 800;
+}
+.check-line input { width: 22px; height: 22px; }
+
+.form-error {
+  margin: 14px 0 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--red-bg);
+  color: var(--red);
+  font-weight: 800;
+}
+
 .text-link {
   display: inline-flex;
   align-items: center;

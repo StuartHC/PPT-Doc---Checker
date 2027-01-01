@@ -30,12 +30,15 @@ import {
 } from "./normalize";
 import { declaresSeveralAnimals, distinctChips, mergeAnimalPages } from "./extract";
 import { renderMessage } from "./message";
+import { readKeyDetails } from "./key-details";
 import type {
   CheckResult,
   Confidence,
   DocExtraction,
   DocRole,
   Finding,
+  KeyDetails,
+  PageRead,
   ParasiteRow,
   PetFields,
   Seen,
@@ -46,6 +49,18 @@ export interface CompareInput {
   destination: string;
   documents: DocExtraction[];
   uploaded?: { role: string; read: boolean; filename: string; unreadPages?: number[] }[];
+  typed?: KeyDetails | null;
+  readOtherPapers?: boolean;
+}
+
+export type LiveTone = "match" | "problem" | "check";
+
+export interface LiveRow {
+  field: string;
+  typed: string;
+  certificate: string | null;
+  tone: LiveTone;
+  page: number;
 }
 
 interface SourcePet {
@@ -66,19 +81,23 @@ export function compareShipment(input: CompareInput): CheckResult {
   const destination = (input.destination || "AE").toUpperCase();
   const uae = destination === "AE" || destination === "DXB" || destination === "UAE";
 
-  const passport = currentDocs(docs, "passport");
-  const cvs = currentDocs(docs, "cvs");
-  const awb = currentDocs(docs, "awb");
-  const permit = currentDocs(docs, "permit");
+  const typed = readKeyDetails(input.typed);
+  const certificateOnly = Boolean(typed) && input.readOtherPapers !== true;
+  const passport = certificateOnly ? [] : currentDocs(docs, "passport");
+  const cvs = certificateOnly ? [] : currentDocs(docs, "cvs");
+  const awb = certificateOnly ? [] : currentDocs(docs, "awb");
+  const permit = certificateOnly ? [] : currentDocs(docs, "permit");
   const exportCert = currentDocs(docs, "export_certificate");
   const anexo = docs.filter((doc) => doc.role === "anexo_c" || doc.docKind === "anexo_c");
-  const history = docs.filter((doc) => doc.historical || doc.role === "other");
+  const history = certificateOnly ? [] : docs.filter((doc) => doc.historical || doc.role === "other");
 
-  requireDoc(findings, passport, "passport", "passport", "pet passport", "pasaporte", input.uploaded);
-  requireDoc(findings, cvs, "cvs", "cvs", "CVS", "CVS", input.uploaded);
-  requireDoc(findings, awb, "awb", "awb", "air waybill", "conocimiento aéreo", input.uploaded);
+  if (!certificateOnly) {
+    requireDoc(findings, passport, "passport", "passport", "pet passport", "pasaporte", input.uploaded);
+    requireDoc(findings, cvs, "cvs", "cvs", "CVS", "CVS", input.uploaded);
+    requireDoc(findings, awb, "awb", "awb", "air waybill", "conocimiento aéreo", input.uploaded);
+    if (uae) requireDoc(findings, permit, "permit", "permit", "UAE import permit", "permiso de importación de EAU", input.uploaded);
+  }
   requireDoc(findings, exportCert, "export certificate", "export_certificate", "export health certificate", "certificado de exportación", input.uploaded);
-  if (uae) requireDoc(findings, permit, "permit", "permit", "UAE import permit", "permiso de importación de EAU", input.uploaded);
 
   const unreadByFile = new Map((input.uploaded ?? []).map((doc) => [doc.filename, new Set(doc.unreadPages ?? [])]));
   for (const doc of docs) {
@@ -115,10 +134,12 @@ export function compareShipment(input: CompareInput): CheckResult {
   const awbDoc = awb.length ? mergeDocs(awb, "awb") : null;
   const permitDoc = permit.length ? mergeDocs(permit, "permit") : null;
 
-  noteChipConflict(findings, passportDoc, "passport", "pasaporte");
-  noteChipConflict(findings, cvsDoc, "CVS", "CVS");
+  if (!certificateOnly) {
+    noteChipConflict(findings, passportDoc, "passport", "pasaporte");
+    noteChipConflict(findings, cvsDoc, "CVS", "CVS");
+  }
   noteChipConflict(findings, exportDoc, "export certificate", "certificado de exportación");
-  noteCertificateConsistency(findings, exportDoc, [passportDoc, cvsDoc, permitDoc]);
+  noteCertificateConsistency(findings, exportDoc, certificateOnly ? [] : [passportDoc, cvsDoc, permitDoc]);
 
   const certificateUnread = (input.uploaded ?? []).some((doc) => doc.role === "export_certificate" && (doc.unreadPages?.length ?? 0) > 0)
     || exportDoc.unreadablePages.length > 0;
@@ -126,11 +147,17 @@ export function compareShipment(input: CompareInput): CheckResult {
   const earlierPets = collectEarlierPets(passportDoc, cvsDoc, permitDoc);
   const used = new Set<number>();
   const petSummaries: { label: string; microchip: string | null }[] = [];
+  const departureDate = firstDate(exportDoc.departureDate, awbDoc?.departureDate);
 
   exportPets.forEach((exportPet, index) => {
     const match = matchPet(exportPet, earlierPets, used);
     const label = petLabel(exportPet, index);
     petSummaries.push({ label, microchip: normalizeChip(exportPet.microchip.value) });
+    if (certificateOnly && typed) {
+      compareTypedPet(findings, label, exportPet, typed);
+      compareCertificateRules(findings, label, exportPet, departureDate, uae, certificateUnread);
+      return;
+    }
     comparePet({
       findings,
       label,
@@ -143,16 +170,179 @@ export function compareShipment(input: CompareInput): CheckResult {
       permitDoc,
       history,
       uae,
-      departureDate: firstDate(exportDoc.departureDate, awbDoc?.departureDate),
+      departureDate,
       certificateUnread,
     });
+    if (typed) compareTypedPet(findings, label, exportPet, typed);
   });
 
-  compareShipmentFields(findings, exportDoc, awbDoc, permitDoc, cvsDoc, passportDoc, uae);
+  if (certificateOnly) {
+    const exportCountry = countryCode(exportDoc.destinationCountry.value || exportDoc.destinationAirport.value);
+    if (uae && exportCountry && exportCountry !== "AE") {
+      findings.push(finding({
+        severity: "problem",
+        field: "destination",
+        certificateValue: exportDoc.destinationCountry.value || exportDoc.destinationAirport.value,
+        earlierValue: "United Arab Emirates",
+        earlierSource: "shipment destination",
+        messageEn: "The export certificate destination is not the United Arab Emirates.",
+        messageEs: "El destino del certificado de exportación no es Emiratos Árabes Unidos.",
+        pageId: exportDoc.destinationCountry.pageId,
+      }));
+    }
+  } else {
+    compareShipmentFields(findings, exportDoc, awbDoc, permitDoc, cvsDoc, passportDoc, uae);
+  }
   compareAnexo(findings, exportDoc, anexo);
-  compareHistory(findings, exportDoc, history);
+  if (!certificateOnly) compareHistory(findings, exportDoc, history);
 
   return finish(findings, petSummaries, docs);
+}
+
+function certificateSure(seen: Seen | undefined): boolean {
+  return Boolean(seen?.value) && confident(seen?.confidence) && seen?.agreed !== false;
+}
+
+function compareTypedPet(findings: Finding[], label: string, exportPet: PetFields, typed: KeyDetails) {
+  compareTypedValue(findings, label, "microchip", exportPet.microchip, typed.microchip, (left, right) => normalizeChip(left) === normalizeChip(right) && (normalizeChip(left)?.length ?? 0) === 15);
+  compareTypedValue(findings, label, "breed", exportPet.breed, typed.breed, (left, right) => breedTokens(left).join(" ") === breedTokens(right).join(" "));
+  compareTypedValue(findings, label, "sex", exportPet.sex, typed.sex, (left, right) => {
+    const a = sexGroup(left);
+    const b = sexGroup(right);
+    return a.group !== "unknown" && a.group === b.group;
+  });
+  compareTypedValue(findings, label, "date of birth", exportPet.dateOfBirth, typed.dateOfBirth, (left, right) => sameDate(left, right));
+  const current = currentRabies([exportPet]);
+  const rabiesDate = current.row?.dateGiven;
+  const rabiesBatch = current.row?.batch;
+  if (current.unread || !rabiesDate) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies date",
+      petLabel: label,
+      earlierValue: typed.rabiesDate,
+      earlierSource: "typed details",
+      messageEn: `${label}: Check this by eye. The rabies date on the certificate is unsure.`,
+      messageEs: `${label}: Revíselo a ojo. La fecha de rabia del certificado no es segura.`,
+    }));
+  } else {
+    compareTypedValue(findings, label, "rabies date", rabiesDate, typed.rabiesDate, (left, right) => sameDate(left, right));
+  }
+  if (!rabiesBatch) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies batch",
+      petLabel: label,
+      earlierValue: typed.rabiesBatch,
+      earlierSource: "typed details",
+      messageEn: `${label}: Check this by eye. The rabies batch on the certificate is unsure.`,
+      messageEs: `${label}: Revíselo a ojo. El lote de rabia del certificado no es seguro.`,
+    }));
+  } else {
+    compareTypedValue(findings, label, "rabies batch", rabiesBatch, typed.rabiesBatch, (left, right) => Boolean(normalizeBatch(left) && normalizeBatch(left) === normalizeBatch(right)));
+  }
+}
+
+function compareTypedValue(
+  findings: Finding[],
+  label: string,
+  field: string,
+  exportSeen: Seen,
+  typedValue: string,
+  same: (left: string, right: string) => boolean,
+) {
+  const sure = certificateSure(exportSeen);
+  if (exportSeen.value && same(exportSeen.value, typedValue) && sure) return;
+  const unsure = !sure;
+  findings.push(finding({
+    severity: unsure ? "check" : "problem",
+    field,
+    petLabel: label,
+    certificateValue: exportSeen.value,
+    earlierValue: typedValue,
+    earlierSource: "typed details",
+    messageEn: unsure
+      ? `${label}: Check this by eye. The ${field} on the certificate is unsure.`
+      : `${label}: the ${field} on the certificate does not match the typed details.`,
+    messageEs: unsure
+      ? `${label}: Revíselo a ojo. ${field} del certificado no es seguro.`
+      : `${label}: ${field} del certificado no coincide con los datos escritos.`,
+    pageId: exportSeen.pageId,
+    documentId: exportSeen.documentId,
+    fieldPath: field,
+    leftLabel: "export certificate",
+    rightLabel: "typed details",
+  }));
+}
+
+function compareCertificateRules(
+  findings: Finding[],
+  label: string,
+  exportPet: PetFields,
+  departureDate: string | null,
+  uae: boolean,
+  certificateUnread: boolean,
+) {
+  const exportCurrent = currentRabies([exportPet]);
+  if (exportCurrent.unread) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies",
+      petLabel: label,
+      messageEn: `${label}: Check this by eye. The latest rabies entry could not be read.`,
+      messageEs: `${label}: Revíselo a ojo. No se pudo leer la última anotación de rabia.`,
+    }));
+  }
+  const validUntil = parseDate(exportCurrent.row?.validUntil.value);
+  if (validUntil && departureDate && compareIso(validUntil, departureDate) < 0) {
+    findings.push(finding({
+      severity: "problem",
+      field: "rabies valid until",
+      petLabel: label,
+      certificateValue: exportCurrent.row?.validUntil.value ?? null,
+      earlierValue: departureDate,
+      earlierSource: "departure date",
+      messageEn: `${label}: rabies vaccination is not valid on the departure date.`,
+      messageEs: `${label}: la vacuna de la rabia no está vigente en la fecha de salida.`,
+    }));
+  } else if (exportCurrent.row && !validUntil) {
+    findings.push(finding({
+      severity: "check",
+      field: "rabies valid until",
+      petLabel: label,
+      certificateValue: exportCurrent.row.validUntil.value,
+      messageEn: `${label}: Check this by eye. The rabies validity date is unsure.`,
+      messageEs: `${label}: Revíselo a ojo. La fecha de validez de la rabia no es segura.`,
+    }));
+  }
+  if (uae) {
+    compareRequiredVaccines(findings, label, exportPet, departureDate, certificateUnread);
+    compareParasites(findings, label, exportPet, null, null, departureDate, false);
+  } else {
+    compareParasitesLoose(findings, label, exportPet, null, null);
+  }
+}
+
+export function livePageRows(typed: KeyDetails, page: PageRead): LiveRow[] {
+  const pet = page.pets[0];
+  if (!pet) return [];
+  const rows: LiveRow[] = [];
+  const add = (field: string, certificate: string | null, confidence: string | undefined, typedValue: string, same: (left: string, right: string) => boolean) => {
+    if (!certificate && !confidence) return;
+    const sure = Boolean(certificate) && confident(confidence) && confidence !== "low";
+    const tone: LiveTone = !sure ? "check" : certificate && same(certificate, typedValue) ? "match" : "problem";
+    rows.push({ field, typed: typedValue, certificate, tone, page: page.pageNumber });
+  };
+  add("microchip", pet.microchip, page.fieldConfidence.microchip, typed.microchip, (left, right) => normalizeChip(left) === normalizeChip(right));
+  add("breed", pet.breed, page.fieldConfidence.breed, typed.breed, (left, right) => breedTokens(left).join(" ") === breedTokens(right).join(" "));
+  add("sex", pet.sex, page.fieldConfidence.sex, typed.sex, (left, right) => sexGroup(left).group !== "unknown" && sexGroup(left).group === sexGroup(right).group);
+  add("date of birth", pet.dateOfBirth, page.fieldConfidence.dateOfBirth, typed.dateOfBirth, (left, right) => sameDate(left, right));
+  const rabies = pet.rabies[pet.rabies.length - 1];
+  if (rabies) {
+    add("rabies date", rabies.dateGiven, rabies.cells?.dateGiven ?? rabies.confidence, typed.rabiesDate, (left, right) => sameDate(left, right));
+    add("rabies batch", rabies.batch, rabies.cells?.batch ?? rabies.confidence, typed.rabiesBatch, (left, right) => Boolean(normalizeBatch(left) && normalizeBatch(left) === normalizeBatch(right)));
+  }
+  return rows;
 }
 
 function comparePet(args: {
@@ -1104,6 +1294,7 @@ function compareParasites(
   cvsPet: PetFields | null,
   passportPet: PetFields | null,
   departureDate: string | null,
+  compareCvs = true,
 ) {
   for (const kind of ["internal", "external"] as const) {
     const exportRow = pickParasite(exportPet.parasites, kind);
@@ -1145,7 +1336,9 @@ function compareParasites(
         }));
       }
     }
-    if (!cvsRow?.date.value) {
+    if (!compareCvs) {
+      continue;
+    } else if (!cvsRow?.date.value) {
       findings.push(finding({
         severity: "unreadable",
         field: `${kind} parasite treatment`,
@@ -2431,6 +2624,7 @@ function applySeverityGate(findings: Finding[], docs: DocExtraction[]): Finding[
   ]);
   return findings.map((item) => {
     if (item.severity !== "problem") return item;
+    if (item.earlierSource === "typed details") return item;
     const involved = seenValues.filter((seenValue) => seenValue.value && (seenValue.value === item.certificateValue || seenValue.value === item.earlierValue || (item.earlierValue ?? "").split(";").map((part) => part.trim()).includes(seenValue.value)));
     const printedSupport = involved.some((seenValue) => seenValue.value !== item.certificateValue && !seenValue.handwritten && seenValue.documentRole !== "cvs" && seenValue.confidence === "high" && seenValue.agreed !== false && !seenValue.implausible);
     const certificate = involved.find((seenValue) => seenValue.documentRole === "export_certificate" && seenValue.value === item.certificateValue);

@@ -11,6 +11,15 @@ export type DocRole =
 
 export type Outcome = "all_good" | "problems" | "needs_look";
 
+export interface KeyDetails {
+  microchip: string;
+  rabiesDate: string;
+  rabiesBatch: string;
+  breed: string;
+  dateOfBirth: string;
+  sex: string;
+}
+
 export interface Seen {
   value: string | null;
   confidence: Confidence;

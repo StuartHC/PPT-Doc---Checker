@@ -1,7 +1,7 @@
 import { sql } from "@/lib/db";
 import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
 import { logEvent, safeError } from "@/lib/log";
-import { getCheck, readNextPage } from "@/lib/store";
+import { applyReadScope, getCheck, readNextPage } from "@/lib/store";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -45,6 +45,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       `update checks set result_json = null, outcome = null, status = 'reading', cross_verify_json = null, reader_calls = 0, updated_at = now() where id = $1`,
       [id],
     );
+    await applyReadScope(id, identity.stage);
   }
   if (body.retry && body.pageId) {
     await sql(
