@@ -10,7 +10,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   if (identity instanceof Response) return identity;
   const { id } = await context.params;
   try {
-    const result = await runCompare(id, identity.stage);
+    const result = await runCompare(id, identity.stage, identity.sub);
     return json({ result });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not compare the documents.";

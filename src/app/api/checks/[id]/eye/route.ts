@@ -28,7 +28,8 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     paper: body.paper,
     value: body.value.trim(),
     name: viewerName(identity),
+    ownerSub: identity.sub,
   });
-  const result = await runCompare(id, identity.stage);
+  const result = await runCompare(id, identity.stage, identity.sub);
   return json({ result });
 }

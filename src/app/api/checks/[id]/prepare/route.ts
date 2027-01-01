@@ -13,7 +13,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const { id } = await context.params;
   const started = Date.now();
   try {
-    const result = await prepareNextPage(id, identity.stage);
+    const result = await prepareNextPage(id, identity.stage, identity.sub);
     return json(result);
   } catch (error) {
     logEvent("prepare_page", {

@@ -12,7 +12,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   const body = await request.json().catch(() => ({})) as { pageIds?: unknown };
   const pageIds = Array.isArray(body.pageIds) ? body.pageIds.filter((item): item is string => typeof item === "string") : [];
   try {
-    await confirmPassportPages(id, identity.stage, pageIds);
+    await confirmPassportPages(id, identity.stage, pageIds, identity.sub);
     return json({ ok: true });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Could not save the passport pages.";

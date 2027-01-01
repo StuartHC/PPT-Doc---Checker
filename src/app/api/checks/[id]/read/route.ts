@@ -1,7 +1,8 @@
 import { sql } from "@/lib/db";
 import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
 import { logEvent, safeError } from "@/lib/log";
-import { applyReadScope, getCheck, readNextPage } from "@/lib/store";
+import { CHECK_READER_CALL_LIMIT } from "@/lib/limits";
+import { applyReadScope, getCheck, readNextPage, readerCallsUsed } from "@/lib/store";
 
 export const runtime = "nodejs";
 export const maxDuration = 300;
@@ -13,7 +14,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   if (identity instanceof Response) return identity;
   const { id } = await context.params;
   const routeStarted = Date.now();
-  const check = await getCheck(id, identity.stage);
+  const check = await getCheck(id, identity.stage, identity.sub);
   if (!check) return json({ error: "Check not found." }, 404);
   const body = await request.json().catch(() => ({})) as { retry?: boolean; pageId?: string; reread?: boolean; route504?: number | boolean };
   const route504s = body.route504 === true ? 1 : Math.max(0, Math.min(50, Number(body.route504 ?? 0) || 0));
@@ -21,6 +22,9 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     await sql(`update checks set route_504s = coalesce(route_504s, 0) + $2 where id = $1`, [id, route504s]);
   }
   if (body.reread) {
+    if (await readerCallsUsed(id) >= CHECK_READER_CALL_LIMIT) {
+      return json({ error: "This check has used its reader allowance." }, 429);
+    }
     await sql(
       `update pages set read_status = 'pending', error = null, read_started_at = null, deferred_id = null, deferred_id_b = null,
               split_top_json = null, read_fallback = null, extraction_json = null, verify_json = null, verify_id = null,
@@ -42,10 +46,10 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
       [id],
     );
     await sql(
-      `update checks set result_json = null, outcome = null, status = 'reading', cross_verify_json = null, reader_calls = 0, updated_at = now() where id = $1`,
+      `update checks set result_json = null, outcome = null, status = 'reading', cross_verify_json = null, updated_at = now() where id = $1`,
       [id],
     );
-    await applyReadScope(id, identity.stage);
+    await applyReadScope(id, identity.stage, identity.sub);
   }
   if (body.retry && body.pageId) {
     await sql(
@@ -65,7 +69,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     async start(controller) {
       const beat = setInterval(() => controller.enqueue(encoder.encode(" ")), 4000);
       try {
-        const result = await readNextPage(id, identity.stage, body.pageId);
+        const result = await readNextPage(id, identity.stage, body.pageId, identity.sub);
         const durationMs = Date.now() - routeStarted;
         logEvent("read_route", {
           durationMs,

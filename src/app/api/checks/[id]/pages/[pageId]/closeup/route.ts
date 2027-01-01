@@ -23,7 +23,7 @@ export async function GET(
   const identity = await requireViewer(request);
   if (identity instanceof Response) return identity;
   const { id, pageId } = await context.params;
-  const check = await getCheck(id, identity.stage);
+  const check = await getCheck(id, identity.stage, identity.sub);
   if (!check) return new Response("Not found", { status: 404 });
   const image = await getPageImage(pageId, id);
   if (!image) return new Response("Not found", { status: 404 });

@@ -12,6 +12,6 @@ export async function DELETE(
   const identity = await requireViewer(request);
   if (identity instanceof Response) return identity;
   const { id, documentId } = await context.params;
-  await deleteDocument(id, documentId, identity.stage);
+  await deleteDocument(id, documentId, identity.stage, identity.sub);
   return json({ ok: true });
 }

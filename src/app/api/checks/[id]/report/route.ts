@@ -8,7 +8,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
   const identity = await requireViewer(request);
   if (identity instanceof Response) return identity;
   const { id } = await context.params;
-  const check = await getCheck(id, identity.stage);
+  const check = await getCheck(id, identity.stage, identity.sub);
   if (!check?.result_json) return Response.json({ error: "No verification result yet." }, { status: 404 });
   const pdf = buildReportPdf({
     title: check.title,
