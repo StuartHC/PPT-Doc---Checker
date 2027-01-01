@@ -5,6 +5,10 @@ export interface ComplianceRule {
   sourceUrl: string | null;
   verified: boolean;
   version: string;
+  destination?: string;
+  effectiveDate?: string | null;
+  lastVerified?: string | null;
+  applicability?: string;
 }
 
 export const UAE_RULES: ComplianceRule[] = [
@@ -15,6 +19,10 @@ export const UAE_RULES: ComplianceRule[] = [
     sourceUrl: null,
     verified: false,
     version: "checker-1",
+    destination: "AE",
+    effectiveDate: null,
+    lastVerified: null,
+    applicability: "Dogs and cats travelling to the UAE, using the rule already in this checker.",
   },
   {
     id: "uae-parasite-14",
@@ -23,6 +31,10 @@ export const UAE_RULES: ComplianceRule[] = [
     sourceUrl: null,
     verified: false,
     version: "checker-1",
+    destination: "AE",
+    effectiveDate: null,
+    lastVerified: null,
+    applicability: "Dogs and cats travelling to the UAE, using the rule already in this checker.",
   },
   {
     id: "uae-vaccines",
@@ -31,8 +43,18 @@ export const UAE_RULES: ComplianceRule[] = [
     sourceUrl: null,
     verified: false,
     version: "checker-1",
+    destination: "AE",
+    effectiveDate: null,
+    lastVerified: null,
+    applicability: "Dogs and cats travelling to the UAE, using the rule already in this checker.",
   },
 ];
+
+export function rulesFor(destination: string): ComplianceRule[] {
+  const code = destination.toUpperCase();
+  if (code !== "AE" && code !== "DXB" && code !== "UAE") return [];
+  return UAE_RULES;
+}
 
 export function complianceNotice(destination: string): string | null {
   const code = destination.toUpperCase();

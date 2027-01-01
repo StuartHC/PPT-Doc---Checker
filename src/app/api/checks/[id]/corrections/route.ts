@@ -13,6 +13,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     documentId?: string;
     fieldPath?: string;
     value?: string;
+    reason?: string;
   } | null;
   if (!body?.documentId || !body.fieldPath || body.value == null) {
     return json({ error: "Enter the corrected value." }, 400);
@@ -25,6 +26,7 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     value: body.value.trim(),
     name: viewerName(identity),
     ownerSub: identity.sub,
+    reason: body.reason,
   });
   const result = await runCompare(id, identity.stage, identity.sub);
   return json({ result });

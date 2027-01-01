@@ -19,6 +19,7 @@ export const SPREAD_READER_CALL_LIMIT = 7;
 export const CHECK_READER_CALL_LIMIT = 168;
 export const MAX_CHECKS_PER_VIEWER = 200;
 export const MAX_DOCUMENTS_PER_CHECK = 30;
+export const RETENTION_DAYS = 365;
 export const PAGE_TIMEOUT_ALLOWANCE = 2;
 
 export function pageCallLimit(spread: boolean): number {

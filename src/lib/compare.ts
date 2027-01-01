@@ -2608,6 +2608,7 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
       return `${paperLabel(paper)}: ${value}${paper !== "export certificate" ? (matches ? " (matches the certificate)" : " (does not match the certificate)") : ""}`;
     }).join(". ");
     const distinct = [...new Set([...papers.values()].filter((value) => value && value !== "—"))];
+    const sameOnEveryPaper = distinct.length <= 1;
     out[index] = {
       ...current,
       severity,
@@ -2617,7 +2618,7 @@ function groupFieldFindings(findings: Finding[]): Finding[] {
       confirmValues: [certificate, ...distinct.filter((value) => value !== certificate)].filter(Boolean),
       pictures: uniquePictures,
       messageEn: sentence(severity === "check"
-        ? `${item.petLabel}: Check this by eye. The ${item.field} is not the same on every paper. ${listed}.`
+        ? `${item.petLabel}: Check this by eye. ${sameOnEveryPaper ? `The ${item.field} needs a look.` : `The ${item.field} is not the same on every paper.`} ${listed}.`
         : `${item.petLabel}: The ${item.field} does not match. ${listed}.`),
       messageEs: sentence(severity === "check"
         ? `${item.petLabel}: Revíselo a ojo. ${item.field} no coincide en todos los papeles.`
@@ -2718,7 +2719,7 @@ function relistPapers(findings: Finding[], docs: DocExtraction[]): Finding[] {
       : chipDiff > 0 && chipDiff <= 2 && papers.some((paper) => paper.name === "CVS" && !valuesMatch("microchip", certificate, paper.value))
         ? `The CVS handwriting reads ${digitWord(chipDiff)} differently.`
         : (item.field === "microchip" ? chipLengthNote(normalizeChip(certificate), normalizeChip(papers.find((paper) => paper.name !== "export certificate")?.value)) : "")
-          || `The ${item.field} is not the same on every paper.`;
+          || (distinct.length <= 1 ? `The ${item.field} needs a look.` : `The ${item.field} is not the same on every paper.`);
     return {
       ...item,
       severity,
