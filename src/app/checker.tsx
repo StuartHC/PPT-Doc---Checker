@@ -481,7 +481,6 @@ export function Checker({ checkId }: { checkId?: string }) {
         <button className="lang" type="button" onClick={toggleLang}>{lang === "en" ? "ES" : "EN"}</button>
       </header>
 
-      <div className="notice testing">{copy.testingNotice}</div>
       {simulated && !hosted && <div className="notice">{copy.simulated}</div>}
       {!readerReady && <div className="notice">{copy.readerMissing}</div>}
       {error && (

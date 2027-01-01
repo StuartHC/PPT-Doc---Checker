@@ -19,5 +19,3 @@ Air waybills and import permits are read from the text layer when every needed f
 Checks and uploaded files are stored in Postgres on Grok Build hosting. The app declares that database in `cursor-app.json`. Local preview uses a file database instead.
 
 Do not put client documents in this repository.
-
-The app currently shows a testing notice in English and Spanish. Remove that notice only after live testing is finished.

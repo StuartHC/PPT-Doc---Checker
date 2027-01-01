@@ -46,9 +46,8 @@ button, input, select { font: inherit; }
 .logo {
   width: 52px;
   height: 52px;
-  border-radius: 50%;
-  object-fit: cover;
-  background: #111;
+  object-fit: contain;
+  background: transparent;
 }
 
 .brand { flex: 1; min-width: 0; }
@@ -367,11 +366,6 @@ details.review-box summary {
   margin-top: 12px;
   font-weight: 700;
 }
-.notice.testing {
-  background: #ffffff;
-  border: 1.5px solid var(--blue);
-}
-
 .steps { display: flex; gap: 8px; margin-top: 14px; }
 .steps button {
   flex: 1;
