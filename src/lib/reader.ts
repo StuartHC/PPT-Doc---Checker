@@ -16,6 +16,7 @@ Rules:
 - Parasite treatments: return one entry per product. Each entry has the product name, strength, ingredients, maker and date together. Do not split ingredients, a repeated ADMINISTRADO line, or the same product into extra entries.
 - Set handwritten true if the values on this page are handwritten rather than printed or typed.
 - On the passport, CVS, export certificate and import permit, copy the pet name, breed, sex and date of birth as separate fields. The breed is the breed or cross, never the pet's name. If the page shows a name but no breed, leave breed null.
+- Sex is male or female only: macho, hembra, M or F. Castrado, castrada, castrated, neutered, spayed, MN and FN are neutered status, not the sex. If the page shows neutered status but not male or female, leave sex null.
 - On an air waybill, copy the flight number and the flight date. If the flight date has no year, copy the day and month and also copy the execution date.
 - Do not use any knowledge of other documents. You are not given the expected values.
 - If the page is an Anexo C customs note, set docKind to anexo_c and copy the certificate number it quotes.

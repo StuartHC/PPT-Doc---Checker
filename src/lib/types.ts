@@ -18,6 +18,7 @@ export interface KeyDetails {
   breed: string;
   dateOfBirth: string;
   sex: string;
+  neutered: string;
 }
 
 export interface Seen {

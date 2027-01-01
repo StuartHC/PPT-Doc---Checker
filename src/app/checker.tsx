@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
-import { batchLooksLikeDate } from "@/lib/normalize";
+import { batchLooksLikeDate, formatDayMonthYear, parseDate, staffDate } from "@/lib/normalize";
 import { renderMessage } from "@/lib/message";
 import { livePageRows, markReadings } from "@/lib/compare";
 import { emptyKeyDetails, keyDetailsError, readKeyDetails } from "@/lib/key-details";
@@ -139,7 +139,7 @@ export function Checker({ checkId }: { checkId?: string }) {
     setDetail(data);
     if (!detailsLoaded) {
       const saved = readKeyDetails(data.check.key_details) ?? emptyKeyDetails();
-      setDetails(data.check.key_details ? { ...emptyKeyDetails(), ...data.check.key_details } : saved);
+      setDetails(saved);
       setReadOtherPapers(data.check.read_other_papers === true);
       setDetailsLoaded(true);
     }
@@ -575,20 +575,24 @@ export function Checker({ checkId }: { checkId?: string }) {
                 <label htmlFor="key-microchip">{copy.microchip}</label>
                 <input id="key-microchip" inputMode="numeric" autoComplete="off" value={details.microchip} onChange={(event) => setDetails({ ...details, microchip: event.target.value })} />
                 <label htmlFor="key-rabies-date">{copy.rabiesDate}</label>
-                <input id="key-rabies-date" type="date" value={details.rabiesDate} onChange={(event) => setDetails({ ...details, rabiesDate: event.target.value })} />
+                <DateField id="key-rabies-date" value={details.rabiesDate} hint={copy.dateHint} onChange={(value) => setDetails({ ...details, rabiesDate: value })} />
                 <label htmlFor="key-rabies-batch">{copy.rabiesBatch}</label>
                 <input id="key-rabies-batch" autoComplete="off" value={details.rabiesBatch} onChange={(event) => setDetails({ ...details, rabiesBatch: event.target.value })} />
                 <label htmlFor="key-breed">{copy.breed}</label>
                 <input id="key-breed" autoComplete="off" value={details.breed} onChange={(event) => setDetails({ ...details, breed: event.target.value })} />
                 <label htmlFor="key-dob">{copy.dateOfBirth}</label>
-                <input id="key-dob" type="date" value={details.dateOfBirth} onChange={(event) => setDetails({ ...details, dateOfBirth: event.target.value })} />
+                <DateField id="key-dob" value={details.dateOfBirth} hint={copy.dateHint} onChange={(value) => setDetails({ ...details, dateOfBirth: value })} />
                 <label htmlFor="key-sex">{copy.sex}</label>
                 <select id="key-sex" value={details.sex} onChange={(event) => setDetails({ ...details, sex: event.target.value })}>
                   <option value=""></option>
                   <option value="Female">{copy.sexFemale}</option>
                   <option value="Male">{copy.sexMale}</option>
-                  <option value="Female neutered">{copy.sexFemaleNeutered}</option>
-                  <option value="Male neutered">{copy.sexMaleNeutered}</option>
+                </select>
+                <label htmlFor="key-neutered">{copy.neutered}</label>
+                <select id="key-neutered" value={details.neutered} onChange={(event) => setDetails({ ...details, neutered: event.target.value })}>
+                  <option value=""></option>
+                  <option value="yes">{copy.neuteredYes}</option>
+                  <option value="no">{copy.neuteredNo}</option>
                 </select>
                 <label className="check-line">
                   <input type="checkbox" checked={readOtherPapers} onChange={(event) => setReadOtherPapers(event.target.checked)} />
@@ -753,6 +757,30 @@ export function Checker({ checkId }: { checkId?: string }) {
   );
 }
 
+function showValue(field: string, value: string): string {
+  if (!/date|birth|valid/i.test(field)) return value;
+  return formatDayMonthYear(value) || value;
+}
+
+function DateField({ id, value, hint, onChange }: { id: string; value: string; hint: string; onChange: (value: string) => void }) {
+  const picker = useRef<HTMLInputElement>(null);
+  const iso = parseDate(value) ?? "";
+  return (
+    <div className="date-field">
+      <input id={id} inputMode="numeric" placeholder={hint} autoComplete="off" value={value} onChange={(event) => onChange(event.target.value)} onBlur={() => onChange(staffDate(value))} />
+      <button className="ghost" type="button" onClick={() => picker.current?.showPicker()}>▾</button>
+      <input
+        ref={picker}
+        className="date-native"
+        type="date"
+        tabIndex={-1}
+        value={iso}
+        onChange={(event) => onChange(formatDayMonthYear(event.target.value))}
+      />
+    </div>
+  );
+}
+
 function LivePages({ detail, copy }: { detail: Detail; copy: ReturnType<typeof t> }) {
   const typed = readKeyDetails(detail.check.key_details);
   if (!typed) return null;
@@ -771,6 +799,7 @@ function LivePages({ detail, copy }: { detail: Detail; copy: ReturnType<typeof t
               <div className={`live-row ${row.tone}`} key={`${page.id}-${row.field}`}>
                 <div><span>{row.field}</span><strong>{row.certificate || copy.unreadValue}</strong></div>
                 <div><span>{copy.typedValue}</span><strong>{row.typed}</strong></div>
+                {row.note && <div className="small">{copy.readUnsure}</div>}
               </div>
             ))}
           </div>
@@ -1119,7 +1148,7 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
                 ]).map((paper) => (
                   <div key={`${paper.paper}-${paper.value}`}>
                     <span>{sourceLabel(paper.paper, lang)}</span>
-                    <strong>{paper.value}</strong>
+                    <strong>{showValue(item.field, paper.value)}</strong>
                   </div>
                 ))}
                 {item.earlierSource && (

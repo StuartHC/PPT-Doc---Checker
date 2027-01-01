@@ -136,6 +136,18 @@ input, select {
 .live-row.problem { background: var(--red-bg); color: var(--red); }
 .live-row.check { background: var(--amber-bg); color: var(--amber); }
 .live-row span { display: block; font-size: 0.82rem; font-weight: 700; }
+.live-row .small { grid-column: 1 / -1; font-weight: 700; }
+
+.date-field { display: flex; gap: 8px; align-items: center; position: relative; }
+.date-field input:not(.date-native) { flex: 1; }
+.date-field .ghost { min-width: 52px; min-height: 52px; }
+.date-native {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
 .live-row strong { display: block; margin-top: 2px; word-break: break-word; }
 
 .check-line {
