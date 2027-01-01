@@ -9,7 +9,8 @@ import { countUploadPages, pageLooksBlank, renderUploadPage, splitSpread } from 
 import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usableRead } from "./reader";
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
-import type { CheckResult, DocExtraction, DocRole, PageRead } from "./types";
+import { keyDetailsError, readKeyDetails } from "./key-details";
+import type { CheckResult, DocExtraction, DocRole, KeyDetails, PageRead } from "./types";
 import { joinHalves, markPageUncertain, needsDoubleRead, readsDisagree, reconcileFullReads, sanitizePage } from "./verify";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
 
@@ -26,6 +27,8 @@ export interface CheckRow {
   updated_at: string;
   result_json: CheckResult | null;
   route_504s?: number;
+  key_details?: KeyDetails | null;
+  read_other_papers?: boolean;
 }
 
 export interface DocumentRow {
@@ -76,7 +79,7 @@ export function isRole(value: string): value is DocRole {
 export async function listChecks(stage: string): Promise<CheckRow[]> {
   return sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
      from checks where stage = $1 order by updated_at desc`,
     [stage],
   );
@@ -85,7 +88,7 @@ export async function listChecks(stage: string): Promise<CheckRow[]> {
 export async function getCheck(id: string, stage: string): Promise<CheckRow | null> {
   const rows = await sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
      from checks where id = $1 and stage = $2`,
     [id, stage],
   );
@@ -108,6 +111,54 @@ export async function createCheck(input: {
   const row = await getCheck(id, input.stage);
   if (!row) throw new Error("Could not create the check.");
   return row;
+}
+
+export function certificateOnly(check: CheckRow): boolean {
+  return Boolean(readKeyDetails(check.key_details)) && check.read_other_papers !== true;
+}
+
+export async function saveKeyDetails(checkId: string, stage: string, details: KeyDetails, readOtherPapers: boolean): Promise<CheckRow> {
+  const check = await getCheck(checkId, stage);
+  if (!check) throw new Error("Check not found.");
+  const error = keyDetailsError(details);
+  if (error) throw new Error(error);
+  await sql(
+    `update checks set key_details = $2::jsonb, read_other_papers = $3, result_json = null, outcome = null, updated_at = now()
+     where id = $1`,
+    [checkId, JSON.stringify(details), readOtherPapers],
+  );
+  await applyReadScope(checkId, stage);
+  const row = await getCheck(checkId, stage);
+  if (!row) throw new Error("Check not found.");
+  return row;
+}
+
+export async function applyReadScope(checkId: string, stage: string): Promise<void> {
+  const check = await getCheck(checkId, stage);
+  if (!check) return;
+  if (certificateOnly(check)) {
+    await sql(
+      `update pages set read_status = 'skipped'
+       where check_id = $1 and read_status in ('pending', 'hold', 'error')
+         and document_id in (select id from documents where check_id = $1 and role not in ('export_certificate', 'anexo_c'))`,
+      [checkId],
+    );
+    return;
+  }
+  if (check.read_other_papers === true && readKeyDetails(check.key_details)) {
+    await sql(
+      `update pages set read_status = case when extraction_json is not null then 'read' else 'pending' end
+       where check_id = $1 and read_status = 'skipped'
+         and document_id in (select id from documents where check_id = $1 and role <> 'passport')`,
+      [checkId],
+    );
+    await sql(
+      `update pages set read_status = case when extraction_json is not null then 'read' else 'hold' end
+       where check_id = $1 and read_status = 'skipped'
+         and document_id in (select id from documents where check_id = $1 and role = 'passport')`,
+      [checkId],
+    );
+  }
 }
 
 export async function deleteCheck(id: string, stage: string): Promise<boolean> {
@@ -392,7 +443,8 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
     }
     const started = Date.now();
     const rendered = await renderUploadPage(bytes, stored.mime, stored.filename, pageNumber);
-    const passport = doc.role === "passport";
+    const skipOther = certificateOnly(check) && doc.role !== "export_certificate" && doc.role !== "anexo_c";
+    const passport = doc.role === "passport" && !skipOther;
     const suggested = passport ? !(await pageLooksBlank(rendered.jpeg)) : null;
     const oriented = passport ? await chooseRotation(rendered.jpeg, rendered.textLayer) : { rotateNeeded: 0 as const };
     const inserted = await sql<{ id: string }>(
@@ -400,7 +452,7 @@ export async function prepareNextPage(checkId: string, stage: string): Promise<{
        values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
        on conflict (document_id, page_number) do nothing
        returning id`,
-      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer, passport ? "hold" : "pending", suggested, oriented.rotateNeeded, passport],
+      [randomUUID(), doc.id, checkId, rendered.pageNumber, rendered.jpeg, rendered.width, rendered.height, rendered.textLayer, skipOther ? "skipped" : passport ? "hold" : "pending", suggested, oriented.rotateNeeded, passport],
     );
     logEvent("prepare_page", {
       status: inserted.length ? "ok" : "exists",
@@ -1016,9 +1068,10 @@ async function finishDocuments(checkId: string) {
     }
     const pending = pages.some((page) => ["pending", "hold", "orienting", "reading", "second", "third"].includes(page.read_status))
       || ((doc.page_count ?? 0) > pages.length);
+    const skippedOnly = pages.length > 0 && pages.every((page) => page.read_status === "skipped");
     await sql(
       `update documents set read_status = $2, extraction_json = $3::jsonb, error = $4 where id = $1`,
-      [doc.id, pending ? "reading" : failed.length ? "error" : "read", JSON.stringify(extraction), failed[0]?.error ?? null],
+      [doc.id, pending ? "reading" : skippedOnly ? "skipped" : failed.length ? "error" : "read", skippedOnly ? null : JSON.stringify(extraction), failed[0]?.error ?? null],
     );
   }
   const still = await sql<{ n: string }>(
@@ -1074,8 +1127,10 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     filename: doc.filename,
     unreadPages: pageRows.filter((page) => page.document_id === doc.id && page.read_status !== "read" && page.read_status !== "skipped").map((page) => page.page_number),
   }));
+  const onlyCertificate = certificateOnly(check);
   for (const doc of docs) {
     if (!doc.extraction_json) continue;
+    if (onlyCertificate && doc.role !== "export_certificate" && doc.role !== "anexo_c") continue;
     const pages = await sql<{ extraction_json: PageRead | null }>(
       `select extraction_json from pages where document_id = $1 order by page_number`,
       [doc.id],
@@ -1098,7 +1153,13 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     const index = extractions.findIndex((item) => item.documentId === eye.document_id);
     if (index >= 0) extractions[index] = applyCorrections(extractions[index], [{ field_path: eye.field_path, value: eye.value }]);
   }
-  const result = compareShipment({ destination: check.destination, documents: extractions, uploaded });
+  const result = compareShipment({
+    destination: check.destination,
+    documents: extractions,
+    uploaded: onlyCertificate ? uploaded.filter((doc) => doc.role === "export_certificate" || doc.role === "anexo_c") : uploaded,
+    typed: readKeyDetails(check.key_details),
+    readOtherPapers: check.read_other_papers === true,
+  });
   if (eyes.length && result.outcome === "all_good") {
     result.eyeConfirmed = eyes.map((eye) => ({
       field: eye.field,

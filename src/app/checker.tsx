@@ -5,8 +5,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
 import { batchLooksLikeDate } from "@/lib/normalize";
 import { renderMessage } from "@/lib/message";
-import { markReadings } from "@/lib/compare";
-import type { CheckResult, DocExtraction, DocRole, Finding } from "@/lib/types";
+import { livePageRows, markReadings } from "@/lib/compare";
+import { emptyKeyDetails, keyDetailsError, readKeyDetails } from "@/lib/key-details";
+import type { CheckResult, DocExtraction, DocRole, Finding, KeyDetails, PageRead } from "@/lib/types";
 
 type CheckSummary = {
   id: string;
@@ -53,11 +54,11 @@ type PageInfo = {
   first_json?: unknown;
   second_json?: unknown;
   third_json?: unknown;
-  extraction_json: { pets?: { microchip?: string | null; rabies?: unknown[] }[]; awbNumber?: string | null; certificateNumber?: string | null } | null;
+  extraction_json: PageRead | null;
 };
 
 type Detail = {
-  check: CheckSummary & { result_json: CheckResult | null; destination: string };
+  check: CheckSummary & { result_json: CheckResult | null; destination: string; key_details?: KeyDetails | null; read_other_papers?: boolean };
   documents: DocumentInfo[];
   pages: PageInfo[];
 };
@@ -94,6 +95,10 @@ export function Checker({ checkId }: { checkId?: string }) {
   const pendingRoute504 = useRef(0);
   const [pickedPages, setPickedPages] = useState<string[]>([]);
   const [changingPicks, setChangingPicks] = useState(false);
+  const [details, setDetails] = useState<KeyDetails>(emptyKeyDetails());
+  const [readOtherPapers, setReadOtherPapers] = useState(false);
+  const [detailsLoaded, setDetailsLoaded] = useState(false);
+  const [formError, setFormError] = useState("");
 
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
@@ -132,9 +137,15 @@ export function Checker({ checkId }: { checkId?: string }) {
     }
     const data = await res.json() as Detail;
     setDetail(data);
+    if (!detailsLoaded) {
+      const saved = readKeyDetails(data.check.key_details) ?? emptyKeyDetails();
+      setDetails(data.check.key_details ? { ...emptyKeyDetails(), ...data.check.key_details } : saved);
+      setReadOtherPapers(data.check.read_other_papers === true);
+      setDetailsLoaded(true);
+    }
     const unfinished = data.pages.some((page) => ["pending", "preparing", "orienting", "reading", "second", "third"].includes(page.read_status))
       || data.documents.some((doc) => doc.read_status === "pending" || doc.read_status === "preparing");
-    if (unfinished && readerReady && !readLoop.current) void readAll(false);
+    if (unfinished && readerReady && readKeyDetails(data.check.key_details) && !readLoop.current) void readAll(false);
     const passportIds = new Set(data.documents.filter((doc) => doc.role === "passport").map((doc) => doc.id));
     const passportPages = data.pages.filter((page) => passportIds.has(page.document_id));
     if (passportPages.length) {
@@ -398,6 +409,30 @@ export function Checker({ checkId }: { checkId?: string }) {
     if (!data.done) await readAll(false);
   }
 
+  async function saveDetails() {
+    if (!checkId) return;
+    const problem = keyDetailsError(details);
+    if (problem) {
+      setFormError(problem);
+      return;
+    }
+    setFormError("");
+    setError("");
+    const res = await fetch(`/api/checks/${checkId}/details`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ details, readOtherPapers }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      setFormError(data.error || "Could not save the details.");
+      return;
+    }
+    await refreshDetail(checkId);
+    setStep(2);
+    setStepChosen(true);
+  }
+
   async function compare() {
     if (!checkId) return;
     setBusy(copy.compare);
@@ -422,14 +457,15 @@ export function Checker({ checkId }: { checkId?: string }) {
 
   const unreadCount = detail?.pages.filter((page) => !["read", "error", "skipped"].includes(page.read_status)).length ?? 0;
   const result = unreadCount === 0 ? detail?.check.result_json ?? null : null;
-  const pending = detail?.pages.some((page) => page.read_status === "pending" || page.read_status === "error") ?? false;
   const hasExport = detail?.documents.some((doc) => doc.role === "export_certificate") ?? false;
-  const hasEarlier = detail?.documents.some((doc) => doc.role !== "export_certificate" && doc.role !== "anexo_c") ?? false;
+  const hasEarlier = Boolean(readKeyDetails(detail?.check.key_details));
+  const detailsReady = hasEarlier;
 
   useEffect(() => {
     if (!detail || stepChosen) return;
     if (detail.check.result_json) setStep(3);
     else if (detail.documents.some((doc) => doc.role === "export_certificate")) setStep(2);
+    else if (readKeyDetails(detail.check.key_details)) setStep(2);
     else setStep(1);
     setStepChosen(true);
   }, [detail, stepChosen]);
@@ -534,12 +570,41 @@ export function Checker({ checkId }: { checkId?: string }) {
           {step === 1 && (
             <section className="card">
               <h2>{copy.step1}</h2>
-              <p className="muted">{copy.earlierHelp}</p>
+              <p className="muted">{copy.keyHint}</p>
+              <form className="key-form" onSubmit={(event) => { event.preventDefault(); void saveDetails(); }}>
+                <label htmlFor="key-microchip">{copy.microchip}</label>
+                <input id="key-microchip" inputMode="numeric" autoComplete="off" value={details.microchip} onChange={(event) => setDetails({ ...details, microchip: event.target.value })} />
+                <label htmlFor="key-rabies-date">{copy.rabiesDate}</label>
+                <input id="key-rabies-date" type="date" value={details.rabiesDate} onChange={(event) => setDetails({ ...details, rabiesDate: event.target.value })} />
+                <label htmlFor="key-rabies-batch">{copy.rabiesBatch}</label>
+                <input id="key-rabies-batch" autoComplete="off" value={details.rabiesBatch} onChange={(event) => setDetails({ ...details, rabiesBatch: event.target.value })} />
+                <label htmlFor="key-breed">{copy.breed}</label>
+                <input id="key-breed" autoComplete="off" value={details.breed} onChange={(event) => setDetails({ ...details, breed: event.target.value })} />
+                <label htmlFor="key-dob">{copy.dateOfBirth}</label>
+                <input id="key-dob" type="date" value={details.dateOfBirth} onChange={(event) => setDetails({ ...details, dateOfBirth: event.target.value })} />
+                <label htmlFor="key-sex">{copy.sex}</label>
+                <select id="key-sex" value={details.sex} onChange={(event) => setDetails({ ...details, sex: event.target.value })}>
+                  <option value=""></option>
+                  <option value="Female">{copy.sexFemale}</option>
+                  <option value="Male">{copy.sexMale}</option>
+                  <option value="Female neutered">{copy.sexFemaleNeutered}</option>
+                  <option value="Male neutered">{copy.sexMaleNeutered}</option>
+                </select>
+                <label className="check-line">
+                  <input type="checkbox" checked={readOtherPapers} onChange={(event) => setReadOtherPapers(event.target.checked)} />
+                  {copy.alsoRead}
+                </label>
+                {formError && <p className="form-error" role="alert">{formError}</p>}
+                <div style={{ marginTop: 14 }}>
+                  <button className="primary" type="submit">{copy.saveDetails}</button>
+                </div>
+              </form>
+              <p className="muted" style={{ marginTop: 16 }}>{copy.earlierHelp}</p>
               {EARLIER.filter((item) => item.role !== "permit" || detail.check.destination === "AE").map((item) => (
                 <UploadSlot
                   key={item.role}
                   label={copy[item.key]}
-                  hint={item.required ? copy.required : copy.optional}
+                  hint={copy.optional}
                   docs={detail.documents.filter((doc) => doc.role === item.role)}
                   pages={detail.pages}
                   copy={copy}
@@ -551,7 +616,7 @@ export function Checker({ checkId }: { checkId?: string }) {
                   }}
                 />
               ))}
-              {passportReady(detail) && (detail.pages.some((page) => page.read_status === "hold") || changingPicks) && (
+              {readOtherPapers && passportReady(detail) && (detail.pages.some((page) => page.read_status === "hold") || changingPicks) && (
                 <PassportPicker
                   checkId={checkId}
                   pages={passportPageList(detail)}
@@ -580,7 +645,7 @@ export function Checker({ checkId }: { checkId?: string }) {
                   }}
                 />
               )}
-              {passportReady(detail) && !detail.pages.some((page) => page.read_status === "hold") && !changingPicks && passportPageList(detail).length > 0 && (
+              {readOtherPapers && passportReady(detail) && !detail.pages.some((page) => page.read_status === "hold") && !changingPicks && passportPageList(detail).length > 0 && (
                 <div style={{ marginTop: 10 }}>
                   <button className="ghost" type="button" onClick={() => {
                     setPickedPages(passportPageList(detail).filter((page) => page.read_status !== "skipped").map((page) => page.id));
@@ -588,11 +653,6 @@ export function Checker({ checkId }: { checkId?: string }) {
                   }}>{copy.passportPickChange}</button>
                 </div>
               )}
-              <div style={{ marginTop: 14 }}>
-                <button className="primary" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(pending || canRetryRead)}>
-                  {busy ? copy.reading : pending || canRetryRead ? copy.retry : copy.read}
-                </button>
-              </div>
             </section>
           )}
 
@@ -676,9 +736,11 @@ export function Checker({ checkId }: { checkId?: string }) {
                   await refreshDetail(checkId);
                 }}
               />
+              {!detailsReady && <p className="muted">{copy.detailsNeeded}</p>}
               <div className="row" style={{ marginTop: 14 }}>
-                <button className="ghost" type="button" disabled={Boolean(busy) || !readerReady} onClick={() => readAll(true)}>{copy.read}</button>
+                <button className="ghost" type="button" disabled={Boolean(busy) || !readerReady || !detailsReady} onClick={() => readAll(true)}>{copy.read}</button>
               </div>
+              <LivePages detail={detail} copy={copy} />
               <div style={{ marginTop: 10 }}>
                 <button className="primary" type="button" disabled={Boolean(busy) || !hasExport} onClick={compare}>{copy.compare}</button>
               </div>
@@ -688,6 +750,33 @@ export function Checker({ checkId }: { checkId?: string }) {
         </>
       )}
     </main>
+  );
+}
+
+function LivePages({ detail, copy }: { detail: Detail; copy: ReturnType<typeof t> }) {
+  const typed = readKeyDetails(detail.check.key_details);
+  if (!typed) return null;
+  const certIds = new Set(detail.documents.filter((doc) => doc.role === "export_certificate" || doc.role === "anexo_c").map((doc) => doc.id));
+  const pages = detail.pages.filter((page) => certIds.has(page.document_id) && page.read_status === "read" && page.extraction_json);
+  if (!pages.length) return null;
+  return (
+    <div style={{ marginTop: 16 }}>
+      <h3>{copy.liveResults}</h3>
+      {pages.map((page) => {
+        const rows = livePageRows(typed, page.extraction_json!);
+        return (
+          <div key={page.id}>
+            <p className="small">{copy.page} {page.page_number}</p>
+            {rows.map((row) => (
+              <div className={`live-row ${row.tone}`} key={`${page.id}-${row.field}`}>
+                <div><span>{row.field}</span><strong>{row.certificate || copy.unreadValue}</strong></div>
+                <div><span>{copy.typedValue}</span><strong>{row.typed}</strong></div>
+              </div>
+            ))}
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
