@@ -7,6 +7,7 @@ import { batchLooksLikeDate, formatDayMonthYear, parseDate, staffDate } from "@/
 import { renderMessage } from "@/lib/message";
 import { livePageRows, markReadings } from "@/lib/compare";
 import { chipDigitDiff } from "@/lib/master-record";
+import { complianceNotice } from "@/lib/compliance";
 import { emptyKeyDetails, keyDetailsError, readKeyDetails } from "@/lib/key-details";
 import type { CheckResult, DocExtraction, DocRole, Finding, KeyDetails, PageRead } from "@/lib/types";
 
@@ -99,6 +100,8 @@ export function Checker({ checkId }: { checkId?: string }) {
   const [details, setDetails] = useState<KeyDetails>(emptyKeyDetails());
   const [readOtherPapers, setReadOtherPapers] = useState(false);
   const [detailsLoaded, setDetailsLoaded] = useState(false);
+  const [query, setQuery] = useState("");
+  const [dark, setDark] = useState(false);
   const [formError, setFormError] = useState("");
 
   useEffect(() => {
@@ -472,13 +475,14 @@ export function Checker({ checkId }: { checkId?: string }) {
   }, [detail, stepChosen]);
 
   return (
-    <main className="app">
+    <main className={dark ? "app dark" : "app"}>
       <header className="top">
         <img className="logo" src="/logo.png" alt="Premier Pet Travel" />
         <div className="brand">
           <h1>{copy.subtitle}</h1>
           <p>{copy.title}{name ? ` · ${name}` : ""}</p>
         </div>
+        <button className="lang" type="button" onClick={() => setDark((value) => !value)}>{dark ? copy.lightMode : copy.darkMode}</button>
         <button className="lang" type="button" onClick={toggleLang}>{lang === "en" ? "ES" : "EN"}</button>
       </header>
 
@@ -518,7 +522,8 @@ export function Checker({ checkId }: { checkId?: string }) {
           </section>
           {!listLoaded && <p className="muted" style={{ marginTop: 16 }}>{copy.loading}</p>}
           {listLoaded && checks.length === 0 && <p className="muted" style={{ marginTop: 16 }}>{copy.empty}</p>}
-          {checks.map((check) => (
+          {checks.length > 0 && <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={copy.searchChecks} aria-label={copy.searchChecks} />}
+          {checks.filter((check) => check.title.toLowerCase().includes(query.trim().toLowerCase())).map((check) => (
             <Link className="check-link" href={`/checks/${check.id}`} key={check.id}>
               <div className="spread">
                 <strong>{check.title}</strong>
@@ -785,6 +790,19 @@ function MasterPanel({ detail, copy, checkId, onSaved, onError }: { detail: Deta
           else onSaved();
         }}>{copy.masterConfirm}</button>
       )}
+    </div>
+  );
+}
+
+function ComparisonMatrix({ result, copy }: { result: CheckResult; copy: ReturnType<typeof t> }) {
+  const rows = result.findings.filter((item) => item.certificateValue || item.earlierValue).slice(0, 30);
+  if (!rows.length) return null;
+  return (
+    <div style={{ marginTop: 12 }}>
+      <h3>{copy.comparisonMatrix}</h3>
+      {rows.map((item) => (
+        <p className="small" key={item.id}>{item.field}: {item.earlierValue ?? "—"} → {item.certificateValue ?? "—"} · {item.severity}</p>
+      ))}
     </div>
   );
 }
@@ -1092,6 +1110,9 @@ function ResultView(props: {
     <section className="card">
       <div className={`banner ${banner}`}>{title}</div>
       <p>{lang === "es" ? result.summaryEs : result.summaryEn}</p>
+      {complianceNotice(props.detail.check.destination) && <p className="muted">{complianceNotice(props.detail.check.destination)}</p>}
+      <p><a className="text-link" href={`/api/checks/${props.checkId}/report`}>{copy.downloadReport}</a></p>
+      <ComparisonMatrix result={result} copy={copy} />
       {result.eyeConfirmed?.length ? (
         <ul>
           {result.eyeConfirmed.map((item) => (
