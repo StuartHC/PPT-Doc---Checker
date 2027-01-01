@@ -2,6 +2,9 @@ import {
   addDays,
   airportCode,
   breedTokens,
+  formatDayMonthYear,
+  neuteredStatus,
+  typedBreedsMatch,
   compareIso,
   confident,
   countryCode,
@@ -61,6 +64,7 @@ export interface LiveRow {
   certificate: string | null;
   tone: LiveTone;
   page: number;
+  note?: string;
 }
 
 interface SourcePet {
@@ -205,12 +209,39 @@ function certificateSure(seen: Seen | undefined): boolean {
 
 function compareTypedPet(findings: Finding[], label: string, exportPet: PetFields, typed: KeyDetails) {
   compareTypedValue(findings, label, "microchip", exportPet.microchip, typed.microchip, (left, right) => normalizeChip(left) === normalizeChip(right) && (normalizeChip(left)?.length ?? 0) === 15);
-  compareTypedValue(findings, label, "breed", exportPet.breed, typed.breed, (left, right) => breedTokens(left).join(" ") === breedTokens(right).join(" "));
-  compareTypedValue(findings, label, "sex", exportPet.sex, typed.sex, (left, right) => {
-    const a = sexGroup(left);
-    const b = sexGroup(right);
-    return a.group !== "unknown" && a.group === b.group;
-  });
+  compareTypedValue(findings, label, "breed", exportPet.breed, typed.breed, (left, right) => typedBreedsMatch(left, right));
+  if (exportPet.sex.value && sexGroup(exportPet.sex.value).group === "unknown") {
+    findings.push(finding({
+      severity: "check",
+      field: "sex",
+      petLabel: label,
+      certificateValue: exportPet.sex.value,
+      earlierValue: typed.sex,
+      earlierSource: "typed details",
+      messageEn: `${label}: Check this by eye. The certificate does not show male or female.`,
+      messageEs: `${label}: Revíselo a ojo. El certificado no muestra macho o hembra.`,
+      pageId: exportPet.sex.pageId,
+    }));
+  } else {
+    compareTypedValue(findings, label, "sex", exportPet.sex, typed.sex, (left, right) => {
+      const a = sexGroup(left);
+      const b = sexGroup(right);
+      return a.group !== "unknown" && a.group === b.group;
+    });
+  }
+  if (typed.neutered === "yes" || typed.neutered === "no") {
+    const certificateNeutered = neuteredStatus(exportPet.sex.value);
+    if (certificateNeutered != null) {
+      compareTypedValue(
+        findings,
+        label,
+        "neutered",
+        { ...exportPet.sex, value: certificateNeutered ? "yes" : "no" },
+        typed.neutered,
+        (left, right) => left === right,
+      );
+    }
+  }
   compareTypedValue(findings, label, "date of birth", exportPet.dateOfBirth, typed.dateOfBirth, (left, right) => sameDate(left, right));
   const current = currentRabies([exportPet]);
   const rabiesDate = current.row?.dateGiven;
@@ -253,6 +284,21 @@ function compareTypedValue(
 ) {
   const sure = certificateSure(exportSeen);
   if (exportSeen.value && same(exportSeen.value, typedValue) && sure) return;
+  if (exportSeen.value && same(exportSeen.value, typedValue) && !sure) {
+    findings.push(finding({
+      severity: "warning",
+      field,
+      petLabel: label,
+      certificateValue: exportSeen.value,
+      earlierValue: typedValue,
+      earlierSource: "typed details",
+      messageEn: `${label}: ${field} matches the typed details. Read unsure.`,
+      messageEs: `${label}: ${field} coincide con los datos escritos. Lectura poco segura.`,
+      pageId: exportSeen.pageId,
+      documentId: exportSeen.documentId,
+    }));
+    return;
+  }
   const unsure = !sure;
   findings.push(finding({
     severity: unsure ? "check" : "problem",
@@ -330,11 +376,21 @@ export function livePageRows(typed: KeyDetails, page: PageRead): LiveRow[] {
   const add = (field: string, certificate: string | null, confidence: string | undefined, typedValue: string, same: (left: string, right: string) => boolean) => {
     if (!certificate && !confidence) return;
     const sure = Boolean(certificate) && confident(confidence) && confidence !== "low";
-    const tone: LiveTone = !sure ? "check" : certificate && same(certificate, typedValue) ? "match" : "problem";
-    rows.push({ field, typed: typedValue, certificate, tone, page: page.pageNumber });
+    const matched = Boolean(certificate && same(certificate, typedValue));
+    const tone: LiveTone = matched ? "match" : !sure ? "check" : "problem";
+    const shownCertificate = field.includes("date") ? formatDayMonthYear(certificate) || certificate : certificate;
+    const shownTyped = field.includes("date") ? formatDayMonthYear(typedValue) || typedValue : typedValue;
+    rows.push({
+      field,
+      typed: shownTyped,
+      certificate: shownCertificate,
+      tone,
+      page: page.pageNumber,
+      note: matched && !sure ? "read unsure" : undefined,
+    });
   };
   add("microchip", pet.microchip, page.fieldConfidence.microchip, typed.microchip, (left, right) => normalizeChip(left) === normalizeChip(right));
-  add("breed", pet.breed, page.fieldConfidence.breed, typed.breed, (left, right) => breedTokens(left).join(" ") === breedTokens(right).join(" "));
+  add("breed", pet.breed, page.fieldConfidence.breed, typed.breed, (left, right) => typedBreedsMatch(left, right));
   add("sex", pet.sex, page.fieldConfidence.sex, typed.sex, (left, right) => sexGroup(left).group !== "unknown" && sexGroup(left).group === sexGroup(right).group);
   add("date of birth", pet.dateOfBirth, page.fieldConfidence.dateOfBirth, typed.dateOfBirth, (left, right) => sameDate(left, right));
   const rabies = pet.rabies[pet.rabies.length - 1];
@@ -1053,7 +1109,7 @@ function compareBreed(findings: Finding[], label: string, exportSeen: Seen, earl
 }
 
 function compareSex(findings: Finding[], label: string, exportSeen: Seen, earlier: Seen | undefined, source = "passport") {
-  if (!exportSeen.value || !confident(exportSeen.confidence)) {
+  if (!exportSeen.value || !confident(exportSeen.confidence) || sexGroup(exportSeen.value).group === "unknown") {
     findings.push(unreadableField(label, "sex", "sexo", exportSeen));
     return;
   }
@@ -1088,19 +1144,6 @@ function compareSex(findings: Finding[], label: string, exportSeen: Seen, earlie
   }
   if (a.group !== b.group) {
     findings.push(mismatch(label, "sex", exportSeen, earlier, true));
-    return;
-  }
-  if (a.neutered !== b.neutered && (a.neutered || b.neutered)) {
-    findings.push(finding({
-      severity: "warning",
-      field: "sex",
-      petLabel: label,
-      certificateValue: exportSeen.value,
-      earlierValue: earlier.value,
-      earlierSource: sourceLabel(earlier),
-      messageEn: `${label}: the sex wording differs, but both mean ${a.group}.`,
-      messageEs: `${label}: el sexo está escrito distinto, pero ambos son ${a.group === "male" ? "macho" : "hembra"}.`,
-    }));
   }
 }
 

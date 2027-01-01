@@ -139,17 +139,38 @@ export type SexGroup = "male" | "female" | "unknown";
 export function sexGroup(value: string | null | undefined): { group: SexGroup; neutered: boolean | null } {
   if (!value) return { group: "unknown", neutered: null };
   const text = fold(value);
-  const neutered = /\b(neutered|castrat|spayed|esteril|mn|fn|mc|fs)\b/.test(text) || /\b(mn|fn)\b/.test(text.replace(/\s/g, ""));
+  const neutered = neuteredStatus(value);
   if (/\b(female|hembra|f)\b/.test(text) || text === "fn" || text === "fs") {
-    return { group: "female", neutered: neutered || text === "fn" || text === "fs" ? true : neutered ? true : null };
+    return { group: "female", neutered };
   }
   if (/\b(male|macho|m)\b/.test(text) || text === "mn" || text === "mc") {
-    return { group: "male", neutered: text === "mn" || text === "mc" ? true : neutered ? true : null };
+    return { group: "male", neutered };
   }
-  if (text === "mn" || text.includes("male neutered") || text.includes("macho castrado")) {
-    return { group: "male", neutered: true };
+  return { group: "unknown", neutered };
+}
+
+export function neuteredStatus(value: string | null | undefined): boolean | null {
+  if (!value) return null;
+  const text = fold(value);
+  if (/\b(not neutered|not castrated|entire|intact|entero|entera|sin castrar)\b/.test(text)) return false;
+  if (/\b(neutered|castrat\w*|spayed|esteril\w*|mn|fn|mc|fs)\b/.test(text)) return true;
+  return null;
+}
+
+export function staffDate(value: string | null | undefined): string {
+  const text = value?.trim() ?? "";
+  const digits = text.replace(/\D/g, "");
+  if (/^\d{8}$/.test(digits) && !/[\/.\-]/.test(text)) {
+    return `${digits.slice(0, 2)}/${digits.slice(2, 4)}/${digits.slice(4)}`;
   }
-  return { group: "unknown", neutered: null };
+  return formatDayMonthYear(text) || text;
+}
+
+export function formatDayMonthYear(value: string | null | undefined): string {
+  const iso = parseDate(value);
+  if (!iso) return value?.trim() ?? "";
+  const [year, month, day] = iso.split("-");
+  return `${day}/${month}/${year}`;
 }
 
 export function speciesGroup(value: string | null | undefined): "dog" | "cat" | "other" | "unknown" {
@@ -294,12 +315,65 @@ export function similarText(a: string, b: string): boolean {
   return distance <= limit;
 }
 
+const CROSS_WORDS = new Set([
+  "mestizo", "mestiza", "mestizos", "mestizas", "cruce", "cruzado", "cruzada", "cruzados", "cruzadas",
+  "cross", "crossbreed", "crossbred", "mix", "mixed", "x", "y",
+]);
+
+const BREED_ALIASES: [string, string][] = [
+  ["pastor aleman", "german shepherd"],
+  ["german shepherd", "german shepherd"],
+  ["alsatian", "german shepherd"],
+  ["husky siberiano", "husky"],
+  ["siberian husky", "husky"],
+  ["labrador retriever", "labrador"],
+  ["pastor belga", "belgian shepherd"],
+  ["belgian shepherd", "belgian shepherd"],
+  ["bulldog frances", "french bulldog"],
+  ["french bulldog", "french bulldog"],
+  ["bulldog ingles", "english bulldog"],
+  ["english bulldog", "english bulldog"],
+  ["caniche", "poodle"],
+  ["galgo", "greyhound"],
+  ["bichon maltes", "maltese"],
+  ["yorkshire terrier", "yorkshire"],
+  ["jack russell terrier", "jack russell"],
+  ["bodeguero", "jack russell"],
+  ["podenco ibicenco", "ibizan hound"],
+  ["ibizan hound", "ibizan hound"],
+  ["pomerania", "pomeranian"],
+  ["carlino", "pug"],
+  ["cocker spaniel", "cocker"],
+  ["pastor australiano", "australian shepherd"],
+  ["australian shepherd", "australian shepherd"],
+  ["dalmata", "dalmatian"],
+  ["san bernardo", "saint bernard"],
+  ["saint bernard", "saint bernard"],
+  ["gran danes", "great dane"],
+  ["great dane", "great dane"],
+  ["shiba inu", "shiba"],
+  ["comun europeo", "domestic shorthair"],
+  ["domestic shorthair", "domestic shorthair"],
+  ["europeo", "domestic shorthair"],
+  ["siames", "siamese"],
+  ["persa", "persian"],
+  ["britanico de pelo corto", "british shorthair"],
+  ["british shorthair", "british shorthair"],
+];
+
 export function breedTokens(value: string): string[] {
-  return fold(value)
-    .replace(/\bx\b/g, " ")
-    .replace(/\bcross\b/g, " ")
-    .split(" ")
-    .filter((token) => token && !["mix", "mixed", "crossbreed"].includes(token));
+  let text = fold(value.replace(/[()[\]{}]/g, " ").replace(/×/g, " "));
+  for (const [from, to] of BREED_ALIASES) {
+    text = text.replace(new RegExp(`\\b${from}\\b`, "g"), to);
+  }
+  return text.split(" ").filter((token) => token && !CROSS_WORDS.has(token));
+}
+
+export function typedBreedsMatch(certificate: string, typed: string): boolean {
+  const typedTokens = breedTokens(typed);
+  if (!typedTokens.length) return false;
+  const certificateTokens = new Set(breedTokens(certificate));
+  return typedTokens.every((token) => certificateTokens.has(token));
 }
 
 export function confident(confidence: string | undefined): boolean {

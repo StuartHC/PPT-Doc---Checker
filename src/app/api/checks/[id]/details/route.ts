@@ -1,6 +1,7 @@
 import { json, refuseCrossSite, requireViewer } from "@/lib/auth";
 import { keyDetailsError } from "@/lib/key-details";
 import { saveKeyDetails } from "@/lib/store";
+import { staffDate } from "@/lib/normalize";
 import type { KeyDetails } from "@/lib/types";
 
 export const runtime = "nodejs";
@@ -21,16 +22,18 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     breed: details.breed ?? "",
     dateOfBirth: details.dateOfBirth ?? "",
     sex: details.sex ?? "",
+    neutered: details.neutered ?? "",
   });
   if (error) return json({ error }, 400);
   try {
     const check = await saveKeyDetails(id, identity.stage, {
       microchip: details.microchip.trim(),
-      rabiesDate: details.rabiesDate.trim(),
+      rabiesDate: staffDate(details.rabiesDate),
       rabiesBatch: details.rabiesBatch.trim(),
       breed: details.breed.trim(),
-      dateOfBirth: details.dateOfBirth.trim(),
+      dateOfBirth: staffDate(details.dateOfBirth),
       sex: details.sex.trim(),
+      neutered: (details.neutered ?? "").trim(),
     }, body?.readOtherPapers === true);
     return json({ check });
   } catch (caught) {

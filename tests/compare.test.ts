@@ -35,13 +35,13 @@ test("a wrong rabies batch is a problem", () => {
   assert.ok(result.findings.some((item) => item.field === "rabies batch" && item.severity === "problem"));
 });
 
-test("Male versus male neutered is a warning, not a failure", () => {
+test("Male versus male neutered is not a sex failure", () => {
   const documents = cleanSet({ exportPet: { sex: "Male" } });
   documents.find((item) => item.role === "passport")!.pets[0].sex = S("MN", "passport");
   documents.find((item) => item.role === "cvs")!.pets[0].sex = S("MN", "cvs");
   const result = compareShipment({ destination: "AE", documents });
   assert.equal(result.outcome, "all_good");
-  assert.ok(result.findings.some((item) => item.field === "sex" && item.severity === "warning"));
+  assert.equal(result.findings.filter((item) => item.field === "sex" && item.severity === "problem").length, 0);
 });
 
 test("Husky versus Husky x Basenji is a problem", () => {
