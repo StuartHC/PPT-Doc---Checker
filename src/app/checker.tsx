@@ -107,6 +107,7 @@ export function Checker({ checkId }: { checkId?: string }) {
   useEffect(() => {
     const saved = localStorage.getItem("ppt-lang");
     if (saved === "es" || saved === "en") setLang(saved);
+    if (localStorage.getItem("ppt-dark") === "1") setDark(true);
     fetch("/api/me").then((res) => res.json()).then((data) => {
       setName(data.name ?? "");
       setSimulated(Boolean(data.simulated));
@@ -482,7 +483,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           <h1>{copy.subtitle}</h1>
           <p>{copy.title}{name ? ` · ${name}` : ""}</p>
         </div>
-        <button className="lang" type="button" onClick={() => setDark((value) => !value)}>{dark ? copy.lightMode : copy.darkMode}</button>
+        <button className="lang" type="button" onClick={() => setDark((value) => { localStorage.setItem("ppt-dark", value ? "0" : "1"); return !value; })}>{dark ? copy.lightMode : copy.darkMode}</button>
         <button className="lang" type="button" onClick={toggleLang}>{lang === "en" ? "ES" : "EN"}</button>
       </header>
 
@@ -523,6 +524,7 @@ export function Checker({ checkId }: { checkId?: string }) {
           {!listLoaded && <p className="muted" style={{ marginTop: 16 }}>{copy.loading}</p>}
           {listLoaded && checks.length === 0 && <p className="muted" style={{ marginTop: 16 }}>{copy.empty}</p>}
           {checks.length > 0 && <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={copy.searchChecks} aria-label={copy.searchChecks} />}
+          {query.trim() && checks.every((check) => !check.title.toLowerCase().includes(query.trim().toLowerCase())) && <p className="muted">{copy.noMatches}</p>}
           {checks.filter((check) => check.title.toLowerCase().includes(query.trim().toLowerCase())).map((check) => (
             <Link className="check-link" href={`/checks/${check.id}`} key={check.id}>
               <div className="spread">

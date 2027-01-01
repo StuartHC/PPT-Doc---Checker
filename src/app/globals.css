@@ -15,15 +15,41 @@
   --shadow: 0 8px 24px rgba(11, 22, 40, 0.08);
 }
 
-body:has(.app.dark) { background: #0B1628; }
-
-.app.dark {
+body:has(.app.dark) {
   --bg: #0B1628;
   --card: #14243B;
   --text: #F8FAFC;
-  --muted: #94A3B8;
+  --muted: #CBD5E1;
   --line: #1E3A5F;
+  --blue: #93C5FD;
   --blue-soft: #1E3A5F;
+  background: #0B1628;
+  color: #F8FAFC;
+}
+
+.app.dark input, .app.dark select {
+  background: #0B1628;
+  color: #F8FAFC;
+  border-color: #1E3A5F;
+}
+
+.app.dark .upload,
+.app.dark .finding-values div,
+.app.dark .page-pick img {
+  background: #14243B;
+  border-color: #1E3A5F;
+  color: #F8FAFC;
+}
+
+.app.dark .primary,
+.app.dark .steps button.current,
+.app.dark .file-btn {
+  color: #0B1628;
+}
+
+.app.dark .file-btn.secondary {
+  color: #F8FAFC;
+  background: #1E3A5F;
 }
 
 * { box-sizing: border-box; }
@@ -272,7 +298,8 @@ details.review-box summary {
   width: 100%;
   text-align: left;
   border: 0;
-  background: #f8fbfe;
+  background: var(--card);
+  color: var(--text);
   border-radius: 12px;
   padding: 10px 12px;
   margin-top: 6px;
@@ -320,7 +347,7 @@ details.review-box summary {
 }
 .pick-card {
   border: 3px solid var(--line);
-  background: #fff;
+  background: var(--card);
   border-radius: 14px;
   padding: 6px;
 }
