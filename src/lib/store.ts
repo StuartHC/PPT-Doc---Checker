@@ -10,6 +10,7 @@ import { fallbackAfterTimeout, pollDeferredRead, readPageSync, readerModel, usab
 import { yearFromExecution } from "./normalize";
 import { pageFromText } from "./text-extract";
 import { keyDetailsError, readKeyDetails } from "./key-details";
+import { buildMasterRecord, masterAsKeyDetails, type MasterRecord } from "./master-record";
 import type { CheckResult, DocExtraction, DocRole, KeyDetails, PageRead } from "./types";
 import { joinHalves, markPageUncertain, needsDoubleRead, readsDisagree, reconcileFullReads, sanitizePage } from "./verify";
 import { assembleChunks, expectedChunkCount, sha256Hex } from "./upload-chunks";
@@ -29,6 +30,9 @@ export interface CheckRow {
   route_504s?: number;
   key_details?: KeyDetails | null;
   read_other_papers?: boolean;
+  master_record?: import("./master-record").MasterRecord | null;
+  travel_date?: string | null;
+  origin?: string | null;
 }
 
 export interface DocumentRow {
@@ -79,7 +83,8 @@ export function isRole(value: string): value is DocRole {
 export async function listChecks(stage: string): Promise<CheckRow[]> {
   return sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers,
+            master_record, travel_date, origin
      from checks where stage = $1 order by updated_at desc`,
     [stage],
   );
@@ -88,7 +93,8 @@ export async function listChecks(stage: string): Promise<CheckRow[]> {
 export async function getCheck(id: string, stage: string): Promise<CheckRow | null> {
   const rows = await sql<CheckRow>(
     `select id, stage, title, destination, status, outcome, created_by_sub, created_by_name,
-            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers
+            created_at::text, updated_at::text, result_json, route_504s, key_details, read_other_papers,
+            master_record, travel_date, origin
      from checks where id = $1 and stage = $2`,
     [id, stage],
   );
@@ -128,6 +134,7 @@ export async function saveKeyDetails(checkId: string, stage: string, details: Ke
     [checkId, JSON.stringify(details), readOtherPapers],
   );
   await applyReadScope(checkId, stage);
+  await refreshMasterRecord(checkId, stage);
   const row = await getCheck(checkId, stage);
   if (!row) throw new Error("Check not found.");
   return row;
@@ -1157,9 +1164,10 @@ export async function runCompare(checkId: string, stage: string): Promise<CheckR
     destination: check.destination,
     documents: extractions,
     uploaded: onlyCertificate ? uploaded.filter((doc) => doc.role === "export_certificate" || doc.role === "anexo_c") : uploaded,
-    typed: readKeyDetails(check.key_details),
+    typed: readKeyDetails(check.key_details) ?? (check.master_record?.confirmed ? masterAsKeyDetails(check.master_record) : null),
     readOtherPapers: check.read_other_papers === true,
   });
+  await refreshMasterRecord(checkId, stage);
   if (eyes.length && result.outcome === "all_good") {
     result.eyeConfirmed = eyes.map((eye) => ({
       field: eye.field,
@@ -1212,10 +1220,51 @@ export async function saveCorrection(input: {
      values ($1, $2, $3, $4, $5, $6)`,
     [randomUUID(), input.checkId, input.documentId, input.fieldPath, input.value, input.name],
   );
+  await sql(
+    `insert into audit_events (id, check_id, kind, field, next_value, reason, actor_name)
+     values ($1, $2, 'correction', $3, $4, 'Manual correction', $5)`,
+    [randomUUID(), input.checkId, input.fieldPath, input.value, input.name],
+  );
   await touch(input.checkId, "ready");
 }
 
+export async function refreshMasterRecord(checkId: string, stage: string): Promise<MasterRecord | null> {
+  const check = await getCheck(checkId, stage);
+  if (!check) return null;
+  const docs = await listDocuments(checkId);
+  const passport = docs.find((doc) => doc.role === "passport" && doc.extraction_json)?.extraction_json ?? null;
+  const previous = check.master_record ?? null;
+  const record = buildMasterRecord(passport, readKeyDetails(check.key_details), previous?.confirmed === true);
+  await sql(`update checks set master_record = $2::jsonb, updated_at = now() where id = $1`, [checkId, JSON.stringify(record)]);
+  return record;
+}
+
+export async function confirmMasterRecord(checkId: string, stage: string, actor: string): Promise<MasterRecord> {
+  const record = await refreshMasterRecord(checkId, stage);
+  if (!record) throw new Error("Check not found.");
+  if (record.uncertain.length) throw new Error("Confirm or type every uncertain critical field first.");
+  const confirmed = { ...record, confirmed: true };
+  await sql(`update checks set master_record = $2::jsonb, updated_at = now() where id = $1`, [checkId, JSON.stringify(confirmed)]);
+  await sql(
+    `insert into audit_events (id, check_id, kind, field, next_value, reason, actor_name)
+     values ($1, $2, 'master_confirmed', 'master record', null, 'Passport master record confirmed', $3)`,
+    [randomUUID(), checkId, actor],
+  );
+  return confirmed;
+}
+
+export async function listAudit(checkId: string) {
+  return sql(
+    `select id, kind, field, previous_value, next_value, reason, actor_name, created_at::text
+     from audit_events where check_id = $1 order by created_at`,
+    [checkId],
+  );
+}
+
 export async function checkDetail(checkId: string, stage: string) {
+  const existing = await getCheck(checkId, stage);
+  if (!existing) return null;
+  if (!existing.master_record) await refreshMasterRecord(checkId, stage);
   const check = await getCheck(checkId, stage);
   if (!check) return null;
   const documents = await listDocuments(checkId);
@@ -1225,7 +1274,8 @@ export async function checkDetail(checkId: string, stage: string) {
      from corrections where check_id = $1 order by created_at`,
     [checkId],
   );
-  return { check, documents, pages, corrections };
+  const audit = await listAudit(checkId);
+  return { check, documents, pages, corrections, audit };
 }
 
 async function touch(checkId: string, status: string) {

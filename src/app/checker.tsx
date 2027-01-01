@@ -6,6 +6,7 @@ import { fieldLabel, roleLabel, sourceLabel, t, type Lang } from "@/lib/i18n";
 import { batchLooksLikeDate, formatDayMonthYear, parseDate, staffDate } from "@/lib/normalize";
 import { renderMessage } from "@/lib/message";
 import { livePageRows, markReadings } from "@/lib/compare";
+import { chipDigitDiff } from "@/lib/master-record";
 import { emptyKeyDetails, keyDetailsError, readKeyDetails } from "@/lib/key-details";
 import type { CheckResult, DocExtraction, DocRole, Finding, KeyDetails, PageRead } from "@/lib/types";
 
@@ -58,7 +59,7 @@ type PageInfo = {
 };
 
 type Detail = {
-  check: CheckSummary & { result_json: CheckResult | null; destination: string; key_details?: KeyDetails | null; read_other_papers?: boolean };
+  check: CheckSummary & { result_json: CheckResult | null; destination: string; key_details?: KeyDetails | null; read_other_papers?: boolean; master_record?: { confirmed: boolean; uncertain: string[]; fields: Record<string, { value: string | null; confidence: string; source: string; page?: number; pageId?: string }> } | null };
   documents: DocumentInfo[];
   pages: PageInfo[];
 };
@@ -602,6 +603,7 @@ export function Checker({ checkId }: { checkId?: string }) {
                   <button className="primary" type="submit">{copy.saveDetails}</button>
                 </div>
               </form>
+              <MasterPanel detail={detail} copy={copy} checkId={checkId} onSaved={() => refreshDetail(checkId)} onError={setError} />
               <p className="muted" style={{ marginTop: 16 }}>{copy.earlierHelp}</p>
               {EARLIER.filter((item) => item.role !== "permit" || detail.check.destination === "AE").map((item) => (
                 <UploadSlot
@@ -754,6 +756,44 @@ export function Checker({ checkId }: { checkId?: string }) {
       )}
     </main>
   );
+}
+
+function MasterPanel({ detail, copy, checkId, onSaved, onError }: { detail: Detail; copy: ReturnType<typeof t>; checkId: string; onSaved: () => void; onError: (message: string) => void }) {
+  const record = detail.check.master_record;
+  if (!record) return null;
+  const passportPages = detail.pages.filter((page) => detail.documents.some((doc) => doc.id === page.document_id && doc.role === "passport") && page.read_status === "read");
+  return (
+    <div style={{ marginTop: 16 }}>
+      <h3>{copy.masterRecord}</h3>
+      {record.confirmed ? <p className="muted">{copy.masterConfirmed}</p> : null}
+      {record.uncertain.length > 0 && <p className="form-error" role="alert">{copy.masterUncertain}: {record.uncertain.join(", ")}</p>}
+      {Object.entries(record.fields).filter(([, field]) => field.value).map(([key, field]) => (
+        <p className="small" key={key}>{key}: {field.value} · {field.source}{field.page ? ` · ${copy.page} ${field.page}` : ""}</p>
+      ))}
+      {passportPages.length > 0 && (
+        <div className="page-pick">
+          {passportPages.map((page) => (
+            <img key={page.id} src={`/api/checks/${checkId}/pages/${page.id}`} alt={`${copy.page} ${page.page_number}`} />
+          ))}
+        </div>
+      )}
+      {!record.confirmed && (
+        <button className="primary" type="button" onClick={async () => {
+          const res = await fetch(`/api/checks/${checkId}/master`, { method: "POST" });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) onError(data.error || copy.masterUncertain);
+          else onSaved();
+        }}>{copy.masterConfirm}</button>
+      )}
+    </div>
+  );
+}
+
+function ChipDigits({ value, other }: { value: string; other: string | null }) {
+  const diffs = new Set(chipDigitDiff(value, other));
+  const digits = value.replace(/\D/g, "");
+  if (!digits || !other) return <>{value}</>;
+  return <>{digits.split("").map((digit, index) => <span key={index} className={diffs.has(index + 1) ? "chip-diff" : undefined}>{digit}</span>)}</>;
 }
 
 function showValue(field: string, value: string): string {
@@ -1147,7 +1187,7 @@ function FindingList({ title, items, lang, copy, onPick, checkId }: { title: str
                 ]).map((paper) => (
                   <div key={`${paper.paper}-${paper.value}`}>
                     <span>{sourceLabel(paper.paper, lang)}</span>
-                    <strong>{showValue(item.field, paper.value)}</strong>
+                    <strong>{item.field === "microchip" ? <ChipDigits value={paper.value} other={paper.value === item.certificateValue ? item.earlierValue : item.certificateValue} /> : showValue(item.field, paper.value)}</strong>
                   </div>
                 ))}
                 {item.earlierSource && (

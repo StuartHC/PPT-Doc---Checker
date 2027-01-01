@@ -158,6 +158,8 @@ input, select {
 }
 .check-line input { width: 22px; height: 22px; }
 
+.chip-diff { background: var(--red-bg); color: var(--red); border-radius: 4px; padding: 0 1px; }
+
 .form-error {
   margin: 14px 0 0;
   padding: 12px 14px;
